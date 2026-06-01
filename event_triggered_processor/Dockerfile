@@ -28,7 +28,7 @@ COPY requirements.txt .
 # Install the function's dependencies
 RUN uv pip install \
     --target ${FUNCTION_DIR} \
-    --no-cache \
+    # --no-cache \
     -r requirements.txt
 
 # Remove unnecessary files to reduce size
