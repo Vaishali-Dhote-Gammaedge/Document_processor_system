@@ -1,0 +1,342 @@
+import os
+import asyncio
+import io
+from typing import Dict, Any, Tuple
+
+from azure.ai.documentintelligence import DocumentIntelligenceClient
+from azure.identity import ClientSecretCredential
+from PIL import Image, UnidentifiedImageError
+
+from aws_lambda_powertools import Logger
+logger = Logger(service="event-processor-v3-langgraph")
+
+class AzureDocumentIntelligenceOCR:
+    """
+    Azure Document Intelligence OCR service for Brazil documents.
+    Uses DefaultAzureCredential and the prebuilt-layout model.
+    """
+
+    def __init__(self):
+        
+        # logger.info(f"SSL_CERT_FILE: {os.environ.get('SSL_CERT_FILE')}")
+        # logger.info(f"SSL_CERT_PATH: {os.environ.get('SSL_CERT_PATH')}")
+        
+        self.endpoint = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT")
+        if not self.endpoint:
+            logger.error("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT is not set")
+            raise ValueError("AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT is not set")
+
+        # Uses dedicated OCR service principal credentials
+        credential = ClientSecretCredential(
+            tenant_id=os.getenv("AZURE_TENANT_ID"),
+            client_id=os.getenv("AZURE_OCR_CLIENT_ID"),
+            client_secret=os.getenv("AZURE_OCR_CLIENT_SECRET")
+        )
+        self.client = DocumentIntelligenceClient(self.endpoint, credential)
+
+        # Allow overriding model ID via env, default to prebuilt-layout
+        self.model_id = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_MODEL_ID", "prebuilt-layout")
+        self.max_side = int(os.getenv("AZURE_OCR_MAX_SIDE", "9900"))
+        self.min_side = int(os.getenv("AZURE_OCR_MIN_SIDE", "50"))
+
+        logger.info("AzureDocumentIntelligenceOCR initialized")
+
+    def _normalize_image_for_azure_ocr(self, image: Image.Image) -> Tuple[Image.Image, Dict[str, Any]]:
+        """Resize image to Azure-safe dimensions while preserving aspect ratio."""
+        original_size = image.size
+        width, height = original_size
+
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid image dimensions for OCR: {original_size}")
+
+        ratio = 1.0
+        largest_side = max(width, height)
+        smallest_side = min(width, height)
+
+        if largest_side > self.max_side:
+            ratio = min(ratio, self.max_side / float(largest_side))
+
+        if smallest_side < self.min_side:
+            ratio = max(ratio, self.min_side / float(smallest_side))
+
+        if ratio == 1.0:
+            return image, {
+                "resized": False,
+                "original_size": original_size,
+                "new_size": original_size
+            }
+
+        new_width = max(1, int(round(width * ratio)))
+        new_height = max(1, int(round(height * ratio)))
+        resized = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+
+        return resized, {
+            "resized": True,
+            "original_size": original_size,
+            "new_size": resized.size
+        }
+
+    def _normalize_image_bytes_for_azure_ocr(self, file_bytes: bytes, filename: str) -> Tuple[bytes, Dict[str, Any]]:
+        """Normalize image bytes when payload is an image; return original bytes for non-images."""
+        try:
+            image = Image.open(io.BytesIO(file_bytes))
+            image.load()
+            source_format = (image.format or "PNG").upper()
+
+            normalized_image, resize_meta = self._normalize_image_for_azure_ocr(image)
+            if not resize_meta["resized"]:
+                return file_bytes, {
+                    **resize_meta,
+                    "normalized": False,
+                    "filename": filename
+                }
+
+            save_format = "JPEG" if source_format == "JPG" else source_format
+            if save_format not in {"JPEG", "PNG", "BMP", "TIFF"}:
+                save_format = "PNG"
+
+            if save_format == "JPEG" and normalized_image.mode in ("RGBA", "P", "LA"):
+                normalized_image = normalized_image.convert("RGB")
+
+            buffer = io.BytesIO()
+            normalized_image.save(buffer, format=save_format)
+
+            return buffer.getvalue(), {
+                **resize_meta,
+                "normalized": True,
+                "filename": filename,
+                "source_format": source_format,
+                "output_format": save_format
+            }
+        except (UnidentifiedImageError, OSError, ValueError):
+            # Non-image payloads (for example PDFs) are passed through as-is.
+            return file_bytes, {
+                "resized": False,
+                "normalized": False,
+                "filename": filename,
+                "reason": "non_image_payload"
+            }
+
+    async def extract_from_bytes(self, file_bytes: bytes, filename: str, use_tables: bool = False) -> Dict[str, Any]:
+        """
+        Extract text from document bytes using Azure Document Intelligence.
+
+        When use_tables=True (gridList present), tables in result.tables are
+        reconstructed as markdown (| col | col |) per page so the LLM can
+        parse grid rows reliably. Plain text lines are preserved as-is.
+        """
+        logger.info(f"Starting Azure Document Intelligence extraction for file: {filename}, use_tables: {use_tables}")
+
+        normalized_bytes, normalization_meta = self._normalize_image_bytes_for_azure_ocr(file_bytes, filename)
+        if normalization_meta.get("resized"):
+            logger.info("Normalized image dimensions for Azure OCR", extra={
+                "file_name": filename,
+                "original_size": normalization_meta.get("original_size"),
+                "new_size": normalization_meta.get("new_size"),
+                "max_side": self.max_side,
+                "min_side": self.min_side,
+                "output_format": normalization_meta.get("output_format")
+            })
+        else:
+            logger.info("Image within Azure OCR dimension limits, no resize needed", extra={
+                "file_name": filename,
+                "original_size": normalization_meta.get("original_size"),
+                "max_side": self.max_side,
+                "min_side": self.min_side,
+                "reason": normalization_meta.get("reason", "within_limits")
+            })
+
+        # Run sync SDK calls in a thread to avoid blocking the asyncio event loop
+        try:
+            if use_tables:
+                # When gridList is present: request markdown output so Azure natively
+                # formats tables as | col | col | — no manual cell reconstruction needed
+                poller = await asyncio.to_thread(
+                    self.client.begin_analyze_document,
+                    self.model_id,
+                    body=normalized_bytes,
+                    content_type="application/octet-stream",
+                    output_content_format="markdown"
+                )
+            else:
+                poller = await asyncio.to_thread(
+                    self.client.begin_analyze_document,
+                    self.model_id,
+                    body=normalized_bytes,
+                    content_type="application/octet-stream"
+                )
+            logger.debug("Azure Document Intelligence poller started successfully")
+            result = await asyncio.to_thread(poller.result)
+            logger.debug("Azure Document Intelligence poller result obtained")
+        except Exception as e:
+            logger.error(f"Azure Document Intelligence extraction failed for {filename}: {e}")
+            raise
+
+        # Infer basic file type from extension for consistency
+        ext = filename.lower().split(".")[-1] if "." in filename else ""
+        file_type = "pdf" if ext in ("pdf", "tiff") else "image"
+
+        az_pages = getattr(result, "pages", None) or []
+        total_pages = len(az_pages) if az_pages else 1
+
+        if not use_tables:
+            # ── ORIGINAL LOGIC (unchanged) ── safe for all existing flows
+            content = result.content or ""
+            pages = [{"page_number": 1, "page_content": content}] if content else []
+            logger.info(f"Extraction complete for {filename}: {total_pages} page(s), file_type: {file_type}")
+            return {
+                "filename": filename,
+                "file_type": file_type,
+                "total_pages": total_pages,
+                "pages": pages,
+                "extracted_text": content,
+                "extraction_method": "azure_document_intelligence",
+                "success": True
+            }
+
+        # Table-aware path: Azure returned result.content as native markdown
+        # (tables already formatted as | col | col | by Azure DI)
+        markdown_content = result.content or ""
+        pages = [{"page_number": 1, "page_content": markdown_content}] if markdown_content else []
+        logger.info(f"Extraction with markdown tables complete for {filename}: {total_pages} page(s), content_length: {len(markdown_content)}")
+        return {
+            "filename": filename,
+            "file_type": file_type,
+            "total_pages": total_pages,
+            "pages": pages,
+            "extracted_text": markdown_content,
+            "extraction_method": "azure_document_intelligence_markdown",
+            "success": True
+        }
+
+    async def extract_with_polygons_from_bytes(self, file_bytes: bytes, filename: str) -> Dict[str, Any]:
+        """
+        Extract text AND per-word/per-line polygon coordinates from document bytes.
+
+        Used exclusively by the generic image flow (node1_ocr_extraction) where polygon
+        coordinates are required for PII masking. Returns polygons normalized to 0.0–1.0
+        (same coordinate space as AWS Textract) by dividing Azure DI page-unit coords by
+        page.width / page.height.
+
+        Output structure matches the Textract-based page_data format expected by node3 and node4:
+        {
+            "pages": [
+                {
+                    "page_number": int,
+                    "width": float,
+                    "height": float,
+                    "unit": "normalized",
+                    "words": [{"content": str, "polygon": [x1,y1,...], "confidence": float, "span": None}],
+                    "lines": [{"content": str, "polygon": [x1,y1,...], "spans": []}]
+                }
+            ],
+            "full_text": str
+        }
+        """
+        logger.info(f"[extract_with_polygons_from_bytes] Starting polygon-aware extraction for: {filename}")
+
+        normalized_bytes, normalization_meta = self._normalize_image_bytes_for_azure_ocr(file_bytes, filename)
+        if normalization_meta.get("resized"):
+            logger.info("[extract_with_polygons_from_bytes] Normalized image dimensions for Azure OCR", extra={
+                "file_name": filename,
+                "original_size": normalization_meta.get("original_size"),
+                "new_size": normalization_meta.get("new_size"),
+                "max_side": self.max_side,
+                "min_side": self.min_side,
+                "output_format": normalization_meta.get("output_format")
+            })
+        else:
+            logger.info("[extract_with_polygons_from_bytes] Image within Azure OCR dimension limits, no resize needed", extra={
+                "file_name": filename,
+                "original_size": normalization_meta.get("original_size"),
+                "max_side": self.max_side,
+                "min_side": self.min_side,
+                "reason": normalization_meta.get("reason", "within_limits")
+            })
+
+        try:
+            poller = await asyncio.to_thread(
+                self.client.begin_analyze_document,
+                self.model_id,
+                body=normalized_bytes,
+                content_type="application/octet-stream"
+            )
+            result = await asyncio.to_thread(poller.result)
+        except Exception as e:
+            logger.error(f"[extract_with_polygons_from_bytes] Azure DI extraction failed for {filename}: {e}")
+            raise
+
+        pages = []
+        full_text_parts = []
+
+        for az_page in (result.pages or []):
+            page_number = az_page.page_number
+            page_width = az_page.width or 1.0
+            page_height = az_page.height or 1.0
+
+            def normalize_polygon(polygon_points) -> list:
+                """Convert Azure DI polygon (list of CurrencyValue-like objects with x/y) to
+                flat normalized [x1,y1,x2,y2,...] list in 0.0-1.0 range."""
+                if not polygon_points:
+                    return []
+                coords = []
+                for pt in polygon_points:
+                    # Azure DI SDK returns polygon as a flat list of floats [x0,y0,x1,y1,...]
+                    # depending on SDK version it can be a list or object
+                    if isinstance(pt, (int, float)):
+                        # flat list — will be handled below
+                        coords.append(pt)
+                    else:
+                        coords.extend([pt.x / page_width, pt.y / page_height])
+                # If SDK returned flat list (alternate SDK versions), normalize pairs
+                if coords and isinstance(polygon_points[0], (int, float)):
+                    normalized = []
+                    for i in range(0, len(coords), 2):
+                        normalized.append(coords[i] / page_width)
+                        if i + 1 < len(coords):
+                            normalized.append(coords[i + 1] / page_height)
+                    return normalized
+                return coords
+
+            words = []
+            for word in (az_page.words or []):
+                norm_polygon = normalize_polygon(word.polygon)
+                words.append({
+                    "content": word.content or "",
+                    "polygon": norm_polygon,
+                    "confidence": getattr(word, "confidence", None),
+                    "span": None
+                })
+
+            lines = []
+            for line in (az_page.lines or []):
+                line_text = line.content or ""
+                norm_polygon = normalize_polygon(line.polygon)
+                lines.append({
+                    "content": line_text,
+                    "polygon": norm_polygon,
+                    "spans": []
+                })
+                if line_text:
+                    full_text_parts.append(line_text)
+
+            pages.append({
+                "page_number": page_number,
+                "width": page_width,
+                "height": page_height,
+                "unit": "normalized",
+                "words": words,
+                "lines": lines
+            })
+
+            logger.info(f"[extract_with_polygons_from_bytes] Page {page_number}: "
+                        f"{len(words)} words, {len(lines)} lines")
+
+        full_text = "\n".join(full_text_parts)
+        logger.info(f"[extract_with_polygons_from_bytes] Complete: {len(pages)} page(s), "
+                    f"{len(full_text)} chars for {filename}")
+
+        return {
+            "pages": pages,
+            "full_text": full_text
+        }
