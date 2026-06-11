@@ -36,6 +36,7 @@ from workflows.state import ProcessingState
 
 from services.azure_extractor import AzureDocumentIntelligenceOCR
 from services.gateway_redaction_service import GatewayRedactionService
+from services.image_processing import quality_gate_enhance_image
 from services.llm_service import LLMService
 from services.config import AzureConfig
 from utils import S3Helper, DynamoDBHelper
@@ -150,9 +151,26 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
                 page_number = page_info["page_number"]
                 image = page_info["image"]
 
+                # apply quality-gated enhancement  and reuse this image downstream.
+                processed_image, quality_meta = quality_gate_enhance_image(
+                    image=image,
+                    threshold=float(os.getenv("IMG_QUALITY_THRESHOLD", "0.5")),
+                    laplacian_reference=float(os.getenv("IMG_QUALITY_LAPLACIAN_REF", "100.0")),
+                    context="v2_shared_preprocess",
+                    document_id=document_id,
+                )
+                logger.info("[node1_ocr_extraction] Applied shared enhancement for Azure page", extra={
+                    "document_id": document_id,
+                    "page_number": page_number,
+                    "quality_score": quality_meta.get("quality_score"),
+                    "laplacian_variance": quality_meta.get("laplacian_variance"),
+                    "threshold": quality_meta.get("threshold"),
+                    "enhanced": quality_meta.get("enhanced")
+                })
+
                 # Convert page image to PNG bytes for Azure DI
                 img_buffer = io.BytesIO()
-                image.save(img_buffer, format="PNG")
+                processed_image.save(img_buffer, format="PNG")
                 image_bytes = img_buffer.getvalue()
 
                 logger.info("[node1_ocr_extraction] Calling Azure Document Intelligence OCR", extra={
@@ -189,13 +207,13 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
 
                 page_data.append({
                     "page_number": page_number,
-                    "width": image.width,
-                    "height": image.height,
+                    "width": processed_image.width,
+                    "height": processed_image.height,
                     "unit": "pixel",   # polygons are normalized 0-1; node4 scales by img_w/img_h
                     "words": words,
                     "lines": lines
                 })
-                all_page_images.append({"page_number": page_number, "image": image})
+                all_page_images.append({"page_number": page_number, "image": processed_image})
 
                 logger.info("[node1_ocr_extraction] Azure OCR page completed", extra={
                     "document_id": document_id,
@@ -722,15 +740,10 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                         logger.warning(f"[node4_image_masking] Failed to overlay token text: {e}")
                     # --------------------------------------------------------
 
-            # Convert to base64 for Vision LLM
-            buffered = io.BytesIO()
+            # Convert to RGB for Vision LLM
             save_image = masked_image.convert("RGB") if masked_image.mode in ("RGBA", "P", "LA") else masked_image
-            
-            
-            save_image.save(buffered, format="JPEG", quality=95, optimize=True)
-            jpeg_bytes = buffered.getvalue()
-            
-             # Optimal resize for GPT-4 Vision (max dimension 2048px for "high" detail)
+
+            # Optimal resize for GPT-4 Vision (max dimension 2048px for "high" detail)
             max_dimension = 2048
             if max(save_image.size) > max_dimension:
                 ratio = max_dimension / max(save_image.size)

@@ -2,7 +2,8 @@ import fitz
 import base64
 import os
 import asyncio
-from PIL import Image
+import numpy as np
+from PIL import Image, ImageOps, ImageFilter, ImageEnhance
 import aiohttp
 import json
 import ssl
@@ -18,6 +19,90 @@ AWS_REGION = os.environ.get('AWS_REGION', 'us-east-1')
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+
+def compute_laplacian_variance(image: Image.Image) -> float:
+    """Compute Laplacian variance as a sharpness proxy, with noise filtering."""
+    gray = image.convert("L")
+    
+    # Apply light Gaussian blur to remove noise before edge detection
+    gray_smoothed = gray.filter(ImageFilter.GaussianBlur(radius=1))
+    
+    arr = np.asarray(gray_smoothed, dtype=np.float32)
+
+    if arr.shape[0] < 3 or arr.shape[1] < 3:
+        return 0.0
+
+    center = arr[1:-1, 1:-1]
+    laplacian = (
+        -4.0 * center
+        + arr[:-2, 1:-1]
+        + arr[2:, 1:-1]
+        + arr[1:-1, :-2]
+        + arr[1:-1, 2:]
+    )
+    return float(laplacian.var())
+
+
+def compute_image_quality_score(image: Image.Image, laplacian_reference: float = 100.0) -> tuple[float, float]:
+    """Return normalized quality score (0-1) and raw Laplacian variance."""
+    if laplacian_reference <= 0:
+        laplacian_reference = 100.0
+
+    laplacian_variance = compute_laplacian_variance(image)
+    score = max(0.0, min(1.0, laplacian_variance / float(laplacian_reference)))
+    return score, laplacian_variance
+
+
+def enhance_image_for_text(image: Image.Image) -> Image.Image:
+    """Apply a lightweight enhancement chain for OCR/LLM readability."""
+    working = image.convert("RGB")
+    working = working.filter(ImageFilter.MedianFilter(size=1))  # Step 1: Denoise first
+    working = ImageOps.autocontrast(working)                     # Step 2: Spread tones on clean image
+    working = ImageEnhance.Sharpness(working).enhance(2.5)       # Step 3: Sharpen
+    return working
+
+
+def quality_gate_enhance_image(
+    image: Image.Image,
+    threshold: float = 0.5,
+    laplacian_reference: float = 100.0,
+    context: str = "image_quality_gate",
+    document_id: Optional[str] = None,
+) -> tuple[Image.Image, dict]:
+    """
+    Binary quality gate:
+    - score >= threshold: skip enhancement
+    - score < threshold: apply enhancement
+
+    Args:
+        image: PIL Image to evaluate and optionally enhance
+        threshold: Quality score threshold (0-1). Enhance if score < threshold
+        laplacian_reference: Reference variance for normalization
+        context: Context label for logging
+        document_id: Optional document ID for logging identification
+    """
+    score, laplacian_variance = compute_image_quality_score(
+        image=image,
+        laplacian_reference=laplacian_reference
+    )
+
+    threshold = max(0.0, min(1.0, threshold))
+    should_enhance = score < threshold
+
+    output_image = enhance_image_for_text(image) if should_enhance else image
+
+    meta = {
+        "context": context,
+        "quality_score": round(score, 6),
+        "laplacian_variance": round(laplacian_variance, 6),
+        "threshold": threshold,
+        "enhanced": should_enhance,
+        "input_size": image.size,
+        "output_size": output_image.size,
+    }
+
+    return output_image, meta
 
 
 def draw_table_lines_on_page(

@@ -1,11 +1,12 @@
 import os
 import asyncio
 import io
-from typing import Dict, Any, Tuple
+from typing import Dict, Any, Optional, Tuple
 
 from azure.ai.documentintelligence import DocumentIntelligenceClient
 from azure.identity import ClientSecretCredential
 from PIL import Image, UnidentifiedImageError
+from services.image_processing import quality_gate_enhance_image
 
 from aws_lambda_powertools import Logger
 logger = Logger(service="event-processor-v3-langgraph")
@@ -38,6 +39,8 @@ class AzureDocumentIntelligenceOCR:
         self.model_id = os.getenv("AZURE_DOCUMENT_INTELLIGENCE_MODEL_ID", "prebuilt-layout")
         self.max_side = int(os.getenv("AZURE_OCR_MAX_SIDE", "9900"))
         self.min_side = int(os.getenv("AZURE_OCR_MIN_SIDE", "50"))
+        self.quality_threshold = float(os.getenv("IMG_QUALITY_THRESHOLD", "0.5"))
+        self.laplacian_reference = float(os.getenv("IMG_QUALITY_LAPLACIAN_REF", "100.0"))
 
         logger.info("AzureDocumentIntelligenceOCR initialized")
 
@@ -117,6 +120,53 @@ class AzureDocumentIntelligenceOCR:
                 "reason": "non_image_payload"
             }
 
+    def _enhance_image_bytes_after_normalization(self, image_bytes: bytes, filename: str,document_id:Optional[str] = None) -> Tuple[bytes, Dict[str, Any]]:
+        """Apply binary quality-gated enhancement to image payloads after resize normalization."""
+        try:
+            image = Image.open(io.BytesIO(image_bytes))
+            image.load()
+            source_format = (image.format or "PNG").upper()
+
+            enhanced_image, quality_meta = quality_gate_enhance_image(
+                image=image,
+                threshold=self.quality_threshold,
+                laplacian_reference=self.laplacian_reference,
+                context="azure_ocr_preprocess",
+                document_id=document_id,
+            )
+
+            if not quality_meta.get("enhanced"):
+                return image_bytes, {
+                    "enhanced": False,
+                    "filename": filename,
+                    "source_format": source_format,
+                    **quality_meta,
+                }
+
+            save_format = "JPEG" if source_format == "JPG" else source_format
+            if save_format not in {"JPEG", "PNG", "BMP", "TIFF"}:
+                save_format = "PNG"
+
+            if save_format == "JPEG" and enhanced_image.mode in ("RGBA", "P", "LA"):
+                enhanced_image = enhanced_image.convert("RGB")
+
+            buffer = io.BytesIO()
+            enhanced_image.save(buffer, format=save_format)
+
+            return buffer.getvalue(), {
+                "enhanced": True,
+                "filename": filename,
+                "source_format": source_format,
+                "output_format": save_format,
+                **quality_meta,
+            }
+        except (UnidentifiedImageError, OSError, ValueError) as exc:
+            return image_bytes, {
+                "enhanced": False,
+                "filename": filename,
+                "reason": f"quality_gate_skipped: {type(exc).__name__}",
+            }
+
     async def extract_from_bytes(self, file_bytes: bytes, filename: str, use_tables: bool = False) -> Dict[str, Any]:
         """
         Extract text from document bytes using Azure Document Intelligence.
@@ -128,6 +178,7 @@ class AzureDocumentIntelligenceOCR:
         logger.info(f"Starting Azure Document Intelligence extraction for file: {filename}, use_tables: {use_tables}")
 
         normalized_bytes, normalization_meta = self._normalize_image_bytes_for_azure_ocr(file_bytes, filename)
+        preprocessed_bytes, preprocess_meta = self._enhance_image_bytes_after_normalization(normalized_bytes, filename,document_id=filename)
         if normalization_meta.get("resized"):
             logger.info("Normalized image dimensions for Azure OCR", extra={
                 "file_name": filename,
@@ -146,6 +197,15 @@ class AzureDocumentIntelligenceOCR:
                 "reason": normalization_meta.get("reason", "within_limits")
             })
 
+        logger.info("Applied quality gate before Azure OCR", extra={
+            "file_name": filename,
+            "quality_score": preprocess_meta.get("quality_score"),
+            "laplacian_variance": preprocess_meta.get("laplacian_variance"),
+            "threshold": preprocess_meta.get("threshold"),
+            "enhanced": preprocess_meta.get("enhanced", False),
+            "reason": preprocess_meta.get("reason")
+        })
+
         # Run sync SDK calls in a thread to avoid blocking the asyncio event loop
         try:
             if use_tables:
@@ -154,7 +214,7 @@ class AzureDocumentIntelligenceOCR:
                 poller = await asyncio.to_thread(
                     self.client.begin_analyze_document,
                     self.model_id,
-                    body=normalized_bytes,
+                    body=preprocessed_bytes,
                     content_type="application/octet-stream",
                     output_content_format="markdown"
                 )
@@ -162,7 +222,7 @@ class AzureDocumentIntelligenceOCR:
                 poller = await asyncio.to_thread(
                     self.client.begin_analyze_document,
                     self.model_id,
-                    body=normalized_bytes,
+                    body=preprocessed_bytes,
                     content_type="application/octet-stream"
                 )
             logger.debug("Azure Document Intelligence poller started successfully")
