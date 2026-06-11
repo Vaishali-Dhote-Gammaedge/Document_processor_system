@@ -51,6 +51,7 @@ AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT = os.environ.get(
     'AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT',
     'https://form-rpa-blueprism-weu-nonprod.cognitiveservices.azure.com'
 )
+SAVE_MASKED_IMAGE_VERSION2 = os.environ.get('SAVE_MASKED_IMAGE_VERSION2', 'true').lower() == 'true'
 
 dynamodb_helper = DynamoDBHelper(region_name=AWS_REGION)
 s3_helper = S3Helper(region_name=AWS_REGION)
@@ -729,7 +730,7 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                         cy = int(sum(ys) / len(ys))
                         # Calculate font size from polygon height to match original text
                         text_height = max(ys) - min(ys)
-                        font_size = max(8, int(text_height * 0.6))
+                        font_size = max(6, int(text_height * 0.4))
                         from PIL import ImageFont
                         try:
                             font = ImageFont.truetype("arial.ttf", size=font_size)
@@ -775,6 +776,30 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                 "compression_ratio_percent": round(compression_ratio, 2),
                 "final_dimensions": save_image.size
             })
+
+            # Save masked image to S3 for V2 payloads only (if toggle is enabled)
+            version = state.get("version", "")
+            job_id = state.get("job_id", "unknown")
+            
+            if SAVE_MASKED_IMAGE_VERSION2 and version == "2":
+                try:
+                    s3_key_masked = f"masked_images/{job_id}/page-{page_num}-masked.jpg"
+                    s3_helper.upload_file(
+                        bucket=state.get("s3_bucket"),
+                        key=s3_key_masked,
+                        data=jpeg_bytes,
+                        content_type="image/jpeg"
+                    )
+                    s3_url_masked = f"s3://{state.get('s3_bucket')}/{s3_key_masked}"
+                    logger.info("[node4_image_masking] Masked image uploaded to S3 (V2)", extra={
+                        "page_number": page_num,
+                        "version": version,
+                        "job_id": job_id,
+                        "s3_url": s3_url_masked,
+                        "file_size_kb": round(len(jpeg_bytes) / 1024, 2)
+                    })
+                except Exception as s3_error:
+                    logger.warning(f"[node4_image_masking] Failed to upload masked image to S3: {s3_error}")
 
             masked_image_urls.append(f"data:image/jpeg;base64,{img_base64}")
             logger.info("[node4_image_masking] Masked page", extra={
