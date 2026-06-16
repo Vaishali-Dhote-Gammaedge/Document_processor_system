@@ -266,8 +266,12 @@ class GatewayRedactionService:
                             if entity["category"] in PII_CATEGORIES:
                                 # Skip PhoneNumber entities with digit count != 10
                                 if entity["category"] == "PhoneNumber":
-                                    digit_count = sum(c.isdigit() for c in entity["text"])
-                                    if digit_count != 10 or ' ' in entity["text"]:
+                                    phone_len = len(entity["text"].strip())
+                                    if phone_len != 10:
+                                        continue
+                                if entity["category"] == "InternationalBankingAccountNumber":
+                                    bank_len = len(entity["text"].strip())
+                                    if bank_len < 8:
                                         continue                 
                                 entities.append({
                                     "text": entity["text"],
