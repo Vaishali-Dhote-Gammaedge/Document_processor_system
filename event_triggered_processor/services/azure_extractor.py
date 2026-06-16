@@ -167,18 +167,27 @@ class AzureDocumentIntelligenceOCR:
                 "reason": f"quality_gate_skipped: {type(exc).__name__}",
             }
 
-    async def extract_from_bytes(self, file_bytes: bytes, filename: str, use_tables: bool = False) -> Dict[str, Any]:
+    async def extract_from_bytes(self, file_bytes: bytes, filename: str, use_tables: bool = False, apply_quality_gate: bool = True) -> Dict[str, Any]:
         """
         Extract text from document bytes using Azure Document Intelligence.
 
         When use_tables=True (gridList present), tables in result.tables are
         reconstructed as markdown (| col | col |) per page so the LLM can
         parse grid rows reliably. Plain text lines are preserved as-is.
+
+        When apply_quality_gate=False (angle probe calls), enhancement is skipped
+        to avoid processing the image twice.
         """
         logger.info(f"Starting Azure Document Intelligence extraction for file: {filename}, use_tables: {use_tables}")
 
         normalized_bytes, normalization_meta = self._normalize_image_bytes_for_azure_ocr(file_bytes, filename)
-        preprocessed_bytes, preprocess_meta = self._enhance_image_bytes_after_normalization(normalized_bytes, filename,document_id=filename)
+
+        if apply_quality_gate:
+            preprocessed_bytes, preprocess_meta = self._enhance_image_bytes_after_normalization(normalized_bytes, filename, document_id=filename)
+        else:
+            preprocessed_bytes = normalized_bytes
+            preprocess_meta = {"enhanced": False, "reason": "quality_gate_skipped_for_angle_probe"}
+
         if normalization_meta.get("resized"):
             logger.info("Normalized image dimensions for Azure OCR", extra={
                 "file_name": filename,
@@ -197,14 +206,15 @@ class AzureDocumentIntelligenceOCR:
                 "reason": normalization_meta.get("reason", "within_limits")
             })
 
-        logger.info("Applied quality gate before Azure OCR", extra={
-            "file_name": filename,
-            "quality_score": preprocess_meta.get("quality_score"),
-            "laplacian_variance": preprocess_meta.get("laplacian_variance"),
-            "threshold": preprocess_meta.get("threshold"),
-            "enhanced": preprocess_meta.get("enhanced", False),
-            "reason": preprocess_meta.get("reason")
-        })
+        if apply_quality_gate:
+            logger.info("Applied quality gate before Azure OCR", extra={
+                "file_name": filename,
+                "quality_score": preprocess_meta.get("quality_score"),
+                "laplacian_variance": preprocess_meta.get("laplacian_variance"),
+                "threshold": preprocess_meta.get("threshold"),
+                "enhanced": preprocess_meta.get("enhanced", False),
+                "reason": preprocess_meta.get("reason")
+            })
 
         # Run sync SDK calls in a thread to avoid blocking the asyncio event loop
         try:
@@ -240,9 +250,17 @@ class AzureDocumentIntelligenceOCR:
         total_pages = len(az_pages) if az_pages else 1
 
         if not use_tables:
-            # ── ORIGINAL LOGIC (unchanged) ── safe for all existing flows
+            # Keep the original response shape unchanged for existing flows, and include the current page angle for orientation workflows.
             content = result.content or ""
-            pages = [{"page_number": 1, "page_content": content}] if content else []
+            page_angle = getattr(az_pages[0], "angle", 0) if az_pages else 0
+            if az_pages or content:
+                pages = [{
+                    "page_number": 1,
+                    "page_content": content,
+                    "angle": page_angle or 0
+                }]
+            else:
+                pages = []
             logger.info(f"Extraction complete for {filename}: {total_pages} page(s), file_type: {file_type}")
             return {
                 "filename": filename,
@@ -257,7 +275,15 @@ class AzureDocumentIntelligenceOCR:
         # Table-aware path: Azure returned result.content as native markdown
         # (tables already formatted as | col | col | by Azure DI)
         markdown_content = result.content or ""
-        pages = [{"page_number": 1, "page_content": markdown_content}] if markdown_content else []
+        page_angle = getattr(az_pages[0], "angle", 0) if az_pages else 0
+        if az_pages or markdown_content:
+            pages = [{
+                "page_number": 1,
+                "page_content": markdown_content,
+                "angle": page_angle or 0
+            }]
+        else:
+            pages = []
         logger.info(f"Extraction with markdown tables complete for {filename}: {total_pages} page(s), content_length: {len(markdown_content)}")
         return {
             "filename": filename,

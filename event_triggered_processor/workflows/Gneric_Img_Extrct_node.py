@@ -6,7 +6,7 @@ Flow: OCR Extract → PII Redact → Map PII to Polygons → Mask Image → Visi
 """
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 import azure.core.exceptions
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
 import operator
 from datetime import datetime
 import json
@@ -151,6 +151,19 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
             for page_info in page_images:
                 page_number = page_info["page_number"]
                 image = page_info["image"]
+
+                # Angle correction via Azure DI page angle 
+                image, angle_meta = await _correct_image_orientation_via_azure(
+                    image=image,
+                    document_id=document_id,
+                    azure_ocr=azure_ocr,
+                    page_number=page_number
+                )
+                logger.info("[node1_ocr_extraction] Angle correction applied", extra={
+                    "document_id": document_id,
+                    "page_number": page_number,
+                    **angle_meta
+                })
 
                 # apply quality-gated enhancement  and reuse this image downstream.
                 processed_image, quality_meta = quality_gate_enhance_image(
@@ -722,12 +735,12 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                     # Scale Textract normalized coords (0.0–1.0) to actual pixel coordinates
                     points = [(polygon[i] * img_w, polygon[i+1] * img_h) for i in range(0, len(polygon), 2)]
                     draw.polygon(points, fill="black", outline="black")
-                    # --- Overlay token ID text in the center of the polygon ---
+                    # --- Overlay token ID text from left side of the polygon ---
                     try:
                         xs = [pt[0] for pt in points]
                         ys = [pt[1] for pt in points]
-                        cx = int(sum(xs) / len(xs))
-                        cy = int(sum(ys) / len(ys))
+                        left_x = int(min(xs) + 4)
+                        mid_y = int((min(ys) + max(ys)) / 2)
                         # Calculate font size from polygon height to match original text
                         text_height = max(ys) - min(ys)
                         font_size = max(6, int(text_height * 0.4))
@@ -736,7 +749,7 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                             font = ImageFont.truetype("arial.ttf", size=font_size)
                         except Exception:
                             font = ImageFont.load_default(size=font_size)
-                        draw.text((cx, cy), token_id, fill="white", font=font, anchor="mm")
+                        draw.text((left_x, mid_y), token_id, fill="white", font=font, anchor="lm")
                     except Exception as e:
                         logger.warning(f"[node4_image_masking] Failed to overlay token text: {e}")
                     # --------------------------------------------------------
@@ -1556,6 +1569,54 @@ def _text_match(search_text: str, target_text: str, fuzzy: bool = True) -> bool:
     
     return False
     
+
+async def _correct_image_orientation_via_azure(
+    image: Image.Image,
+    document_id: str,
+    azure_ocr: 'AzureDocumentIntelligenceOCR',
+    page_number: int = 1
+) -> Tuple[Image.Image, Dict[str, Any]]:
+    """Detect page angle with Azure DI and rotate the page image when needed."""
+    try:
+        min_angle_threshold = float(os.getenv("MIN_AZURE_ANGLE_THRESHOLD", "0.5"))
+
+        # Azure DI expects bytes; use PNG to preserve quality for detection.
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        probe_bytes = buffer.getvalue()
+
+        result = await azure_ocr.extract_from_bytes(
+            probe_bytes,
+            f"{document_id}_page_{page_number}.png",
+            apply_quality_gate=False
+        )
+
+        detected_angle = 0.0
+        if result.get("pages"):
+            detected_angle = float(result["pages"][0].get("angle", 0) or 0)
+
+        if abs(detected_angle) < min_angle_threshold:
+            return image, {
+                "angle_detected": detected_angle,
+                "angle_corrected": False,
+                "reason": "below_threshold",
+                "threshold": min_angle_threshold
+            }
+
+        rotation_to_apply = detected_angle
+
+        corrected_image = image.rotate(rotation_to_apply, expand=True, resample=Image.Resampling.BICUBIC)
+
+        return corrected_image, {
+            "angle_detected": detected_angle,
+            "angle_corrected": True,
+            "rotation_applied": rotation_to_apply,
+            "threshold": min_angle_threshold
+        }
+
+    except Exception as e:
+        logger.warning(f"[AngleCorrect] Failed on page {page_number}, skipping correction: {e}")
+        return image, {"error": str(e), "angle_corrected": False}
 
 
 def _load_page_images(file_bytes: bytes, num_pages: int) -> List[Dict[str, Any]]:

@@ -263,7 +263,12 @@ class GatewayRedactionService:
                                     else:
                                         entity["text"] = iban_parts[0]
                             #only add entities that are in our defined PII categories list to ensure we only redact expected types            
-                            if entity["category"] in PII_CATEGORIES:                
+                            if entity["category"] in PII_CATEGORIES:
+                                # Skip PhoneNumber entities with digit count != 10
+                                if entity["category"] == "PhoneNumber":
+                                    digit_count = sum(c.isdigit() for c in entity["text"])
+                                    if digit_count != 10 or ' ' in entity["text"]:
+                                        continue                 
                                 entities.append({
                                     "text": entity["text"],
                                     "category": entity["category"],
