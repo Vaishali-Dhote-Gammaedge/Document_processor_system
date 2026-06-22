@@ -726,7 +726,9 @@ if document type not identified:
             ],
             max_tokens=100,
             temperature=0.3,
-            response_format="json_object"
+            response_format="json_object",
+            job_id=state.get("job_id"),
+            purpose="Classification",
         )
         logger.info(f"LLM Response : {llm_response}")
         

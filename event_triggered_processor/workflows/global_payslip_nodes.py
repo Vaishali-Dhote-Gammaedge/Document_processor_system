@@ -528,14 +528,21 @@ async def export_to_excel_node_global(state: dict) -> dict:
             "status": "error"
         }
 
-async def process_employee(filename,employee_name, start_page, end_page, image_data_list, prompt):
+async def process_employee(filename,employee_name, start_page, end_page, image_data_list, prompt, job_id=None, purpose=None):
     # Collect image paths for the employee's page range
     image_paths = []
     for page_num in range(start_page, end_page + 1):
         image_paths.append(image_data_list[page_num - 1]['data'])  # page_num is 1-based index
-    # Call LLM with these images only dont send all 
+    # Call LLM with these images only dont send all
     logger.info("here is the prompt being sent to llm", extra={"prompt": prompt})
-    llm_result = await extract_data_with_llm_async_list_bedrock(image_paths, prompt=prompt, type_hint="image", logger=logger)
+    llm_result = await extract_data_with_llm_async_list_bedrock(
+        image_paths,
+        prompt=prompt,
+        type_hint="image",
+        logger=logger,
+        job_id=job_id,
+        purpose=purpose,
+    )
     # result = await call_llm(employee_name, image_paths)
                     # Parse result
     parsed_result = {}
@@ -1241,7 +1248,9 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
             anchor_result = await extract_data_with_llm_async(
                 image_data=masked_page_images[0]['data'],
                 prompt=emp_prompt_template.format(doc_anchor_fields=doc_anchor_fields, markdown_text=state["first_page_text"], type_hint="text"),
-                system_prompt=Doc_Seperator_System_Prompt
+                system_prompt=Doc_Seperator_System_Prompt,
+                job_id=state.get("job_id"),
+                purpose="Payslip",
             )
             print(anchor_result)
             logger.info("Anchor extraction result for employee segmentation", extra={"anchor_result": anchor_result})
@@ -1316,7 +1325,7 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                     page_prompt = f"Extract these fields from the payslip image: {', '.join(fields_to_extract)}"
                 
                 # Send to LLM for extraction (async)
-                llm_result = await extract_data_with_llm_async(page_info['data'], page_prompt,system_prompt=system_prompt)
+                llm_result = await extract_data_with_llm_async(page_info['data'], page_prompt,system_prompt=system_prompt, job_id=state.get("job_id"), purpose="Payslip")
                 
                 # Parse result
                 parsed_result = {}
@@ -1363,7 +1372,7 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                     if end_page-start_page > 5:
                         logger.warning(f"Employee {employee_name} has a large page range ({start_page}-{end_page}). Consider breaking it down for better performance.")
                     else:
-                        tasks.append(process_employee(filename=state["pdf_filename"], employee_name=employee_name, start_page=start_page, end_page=end_page, image_data_list=masked_page_images, prompt=base_prompt_template.format(fields_to_extract=fields_to_extract, grid_list=grid_list, context_list=state["contextList"] if state["contextList"] else "", input_json=json.dumps(state["input_json"]),list_of_redacted_entitites =[token.token_id for token in  state["redaction_result"].tokens] if state["redaction_result"] else [])))
+                        tasks.append(process_employee(filename=state["pdf_filename"], employee_name=employee_name, start_page=start_page, end_page=end_page, image_data_list=masked_page_images, prompt=base_prompt_template.format(fields_to_extract=fields_to_extract, grid_list=grid_list, context_list=state["contextList"] if state["contextList"] else "", input_json=json.dumps(state["input_json"]),list_of_redacted_entitites =[token.token_id for token in  state["redaction_result"].tokens] if state["redaction_result"] else []), job_id=state.get("job_id"), purpose="Payslip"))
             all_chunks = await asyncio.gather(*tasks)
         
         

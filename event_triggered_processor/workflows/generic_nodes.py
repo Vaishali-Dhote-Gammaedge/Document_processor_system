@@ -232,7 +232,9 @@ async def generic_extract_fields_node(state: Dict[str, Any]) -> Dict[str, Any]:
                 {"role": "system", "content": Playground_System_Prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            response_format="string"
+            response_format="string",
+            job_id=state.get("job_id"),
+            purpose="Playground",
         )
         logger.info("LLM Response Dict : %s", llm_response_dict)
 

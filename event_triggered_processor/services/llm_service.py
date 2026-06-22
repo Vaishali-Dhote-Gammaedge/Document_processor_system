@@ -23,6 +23,7 @@ from azure.identity import ClientSecretCredential
 from openai import AzureOpenAI, AsyncAzureOpenAI
 
 from services.config import AzureConfig
+from services.llm_usage_logger import write_llm_usage
 from utils.retry import RetryHandler
 
 from aws_lambda_powertools import Logger
@@ -222,7 +223,9 @@ class LLMService:
         model: Optional[str] = None,
         temperature: float = 0.0,
         max_tokens: int = 5000,
-        response_format={"type": "text"}
+        response_format={"type": "text"},
+        job_id: Optional[str] = None,
+        purpose: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Create a chat completion using Azure OpenAI (async).
@@ -233,6 +236,8 @@ class LLMService:
             temperature: Sampling temperature (0.0 = deterministic)
             max_tokens: Maximum tokens to generate
             response_format: Response format ("json_object" or "text")
+            job_id: Job this call belongs to (stored in the usage log)
+            purpose: Flow/feature making the call (stored as llm_purpose)
 
         Returns:
             Response dictionary with content and metadata:
@@ -277,11 +282,30 @@ class LLMService:
                 "finish_reason": response.choices[0].finish_reason
             }
 
-        # Use retry handler for robust completions
-        return await self._retry_handler.execute_async(
-            _completion,
-            error_message="Azure OpenAI Chat Completion"
+        # Use retry handler for robust completions, capturing usage for cost tracking
+        try:
+            result = await self._retry_handler.execute_async(
+                _completion,
+                error_message="Azure OpenAI Chat Completion"
+            )
+        except Exception:
+            write_llm_usage(
+                None,
+                job_id=job_id,
+                provider="azure",
+                purpose=purpose,
+                status="FAILED",
+            )
+            raise
+
+        write_llm_usage(
+            result,
+            job_id=job_id,
+            provider="azure",
+            purpose=purpose,
+            status="SUCCESS",
         )
+        return result
 
     def chat_completion_sync(
         self,

@@ -404,7 +404,9 @@ async def extract_fields_node(state: Dict[str, Any]) -> Dict[str, Any]:
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt}
             ],
-            response_format="json_object"
+            response_format="json_object",
+            job_id=state.get("job_id"),
+            purpose="Contract" if version == "6" else "RawTextToLLM",
         )
         logger.info("[extract_fields_node] LLM Response : %s", llm_response_dict)
           # Parse JSON response from the content field

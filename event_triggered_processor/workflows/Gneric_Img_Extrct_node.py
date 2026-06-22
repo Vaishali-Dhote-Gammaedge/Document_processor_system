@@ -1119,7 +1119,9 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
             messages=messages,
             response_format={"type": "json_object"},
             temperature=0.1,
-            max_tokens=4096
+            max_tokens=4096,
+            job_id=state.get("job_id"),
+            purpose="ImageToLLM",
         )
         
         # Parse and validate response

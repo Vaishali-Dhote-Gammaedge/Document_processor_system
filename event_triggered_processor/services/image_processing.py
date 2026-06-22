@@ -9,6 +9,7 @@ import json
 import ssl
 # from services.llm_service import LLMService
 from services.llm_service_bedrock import LLMService
+from services.llm_usage_logger import write_llm_usage
 from services.config import AzureConfig, BedrockConfig
 import logging
 from typing import Optional
@@ -224,7 +225,7 @@ def extract_page_images(pdf_path, output_folder="page_images", dpi=300):
     return image_infos
 
 
-def extract_data_with_llm(image_data, prompt="Extract all text and data from this image"):
+def extract_data_with_llm(image_data, prompt="Extract all text and data from this image", job_id=None, purpose=None):
     """
     DEPRECATED: Synchronous wrapper for backward compatibility.
     Use extract_data_with_llm_async for new code.
@@ -239,7 +240,7 @@ def extract_data_with_llm(image_data, prompt="Extract all text and data from thi
             asyncio.set_event_loop(new_loop)
             try:
                 return new_loop.run_until_complete(
-                    extract_data_with_llm_async(image_data, prompt)
+                    extract_data_with_llm_async(image_data, prompt, job_id=job_id, purpose=purpose)
                 )
             finally:
                 new_loop.close()
@@ -251,10 +252,10 @@ def extract_data_with_llm(image_data, prompt="Extract all text and data from thi
     except RuntimeError:
         # No event loop running, use asyncio.run
         traceback.print_exc()
-        return asyncio.run(extract_data_with_llm_async(image_data, prompt))
+        return asyncio.run(extract_data_with_llm_async(image_data, prompt, job_id=job_id, purpose=purpose))
 
 
-async def extract_data_with_llm_async(image_data, prompt="Extract all text and data from this image", type_hint: Optional[str] = "image", system_prompt: Optional[str] = None):
+async def extract_data_with_llm_async(image_data, prompt="Extract all text and data from this image", type_hint: Optional[str] = "image", system_prompt: Optional[str] = None, job_id: Optional[str] = None, purpose: Optional[str] = None):
     """
     Async version: Send image to LLM for data extraction using Azure OpenAI vision model.
     Uses the existing LLMService infrastructure.
@@ -311,7 +312,9 @@ async def extract_data_with_llm_async(image_data, prompt="Extract all text and d
             messages=messages,
             model="gpt-4.1-mini_2025-04-14-pgo-emea",  # Vision model
             response_format=None,  # No JSON format for vision
-            max_tokens=1000
+            max_tokens=1000,
+            job_id=job_id,
+            purpose=purpose,
         )
         
         logger.info(f"Response type: {type(response)}")
@@ -576,7 +579,7 @@ async def extract_data_with_llm_async_bedrock(image_data, prompt="Extract all te
         return error_msg
     
 
-async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extract all text and data from this image", type_hint: Optional[str] = "image", logger=logger):
+async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extract all text and data from this image", type_hint: Optional[str] = "image", logger=logger, job_id: Optional[str] = None, purpose: Optional[str] = None):
     """
     Async version: Send multiple images to Bedrock LLM for data extraction.
     Uses direct API calls to Bedrock via AI Gateway.
@@ -690,7 +693,23 @@ async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extr
         
         logger.info(f"Response type: {type(response_json)}")
         logger.info(f"Response content: {response_json}")
-        
+
+        # Capture token usage for cost tracking. Bedrock names tokens
+        bedrock_usage = response_json.get("usage") or {}
+        write_llm_usage(
+            {
+                "model": bedrock_model,
+                "usage": {
+                    "prompt_tokens": bedrock_usage.get("inputTokens", 0),
+                    "completion_tokens": bedrock_usage.get("outputTokens", 0),
+                    "total_tokens": bedrock_usage.get("totalTokens", 0),
+                },
+            },
+            job_id=job_id,
+            provider="bedrock",
+            purpose=purpose,
+            status="SUCCESS",
+        )
         # Extract result from response
         result = response_json["output"]["message"]["content"][0]["text"]
         
@@ -706,4 +725,11 @@ async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extr
         traceback.print_exc()
         error_msg = f"Error processing image with LLM: {str(e)}"
         logger.error(f"LLM extraction error: {error_msg}")
-        return error_msg    
+        write_llm_usage(
+            None,
+            job_id=job_id,
+            provider="bedrock",
+            purpose=purpose,
+            status="FAILED",
+        )
+        return error_msg

@@ -419,7 +419,9 @@ Allowed values and behavior:
             ],
             max_tokens=100,
             temperature=0.3,
-            response_format="json_object"
+            response_format="json_object",
+            job_id=state.get("job_id"),
+            purpose="ClassificationValidation",
         )
         
         logger.info(f"[validate_classification_llm_node] LLM Response: {llm_response}")
