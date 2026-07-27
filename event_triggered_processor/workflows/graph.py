@@ -84,6 +84,16 @@ from workflows.classification_validation_nodes import(
     format_classification_response_node
 )
 
+# Import Version 2e nodes (large-PDF variant of version 2)
+from workflows.v2e_nodes import (
+    v2e_extract_text,
+    v2e_redact_pii,
+    v2e_locate_pages,
+    v2e_image_extraction,
+    v2e_consolidate,
+    route_after_v2e_extract,
+)
+
 from aws_lambda_powertools import Logger
 logger = Logger(service="event-processor-v3-langgraph")
 
@@ -104,6 +114,9 @@ def route_initial(state: ProcessingState) -> str:
     elif version == "2":
         logger.info("Triggered imageToLLM workflow")
         return "generic_image_ocr"
+    elif version == "2e":
+        logger.info("Triggered imageToLLM (v2e) large-PDF workflow")
+        return "v2e_extract_text"
     elif version == "3":
         logger.info("Triggered payslip workflow")
         return "prepare_payslip_global"
@@ -198,7 +211,16 @@ def create_processing_graph():
     workflow.add_node("validate_classification_llm",validate_classification_llm_node)
     workflow.add_node("unmask_classification_values",unmask_classification_values_node)
     workflow.add_node("format_classification_response",format_classification_response_node)
-    
+
+    # ============================================================================
+    # Add Version 2e Pipeline Nodes (large-PDF variant of version 2)
+    # ============================================================================
+    workflow.add_node("v2e_extract_text", v2e_extract_text)
+    workflow.add_node("v2e_redact_pii", v2e_redact_pii)
+    workflow.add_node("v2e_locate_pages", v2e_locate_pages)
+    workflow.add_node("v2e_image_extraction", v2e_image_extraction)
+    workflow.add_node("v2e_consolidate", v2e_consolidate)
+
     logger.info(f"Registered nodes: {list(workflow.nodes.keys())}")
     # Define edges (linear flow with error handling)
     workflow.add_conditional_edges(START, route_initial)
@@ -640,6 +662,35 @@ def create_processing_graph():
         )
 
     workflow.add_edge("generic_image_export_to_excel", END)
+
+    # ============================================================================
+    # Version 2e edges (large-PDF variant of version 2)
+    # ============================================================================
+    workflow.add_conditional_edges(
+        "v2e_extract_text",
+        route_after_v2e_extract,
+        {
+            "fallback_v2": "generic_image_ocr",
+            "continue": "v2e_redact_pii",
+            "error": END
+        }
+    )
+    workflow.add_conditional_edges(
+        "v2e_redact_pii",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2e_locate_pages", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2e_locate_pages",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2e_image_extraction", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2e_image_extraction",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2e_consolidate", "error": END}
+    )
+    workflow.add_edge("v2e_consolidate", END)
 
     # Compile the graph
     compiled_graph = workflow.compile()

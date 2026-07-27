@@ -18,6 +18,7 @@ import httpx
 import json
 import logging
 import os
+import time
 from typing import Optional, Dict, Any, List
 from azure.identity import ClientSecretCredential
 from openai import AzureOpenAI, AsyncAzureOpenAI
@@ -58,6 +59,7 @@ class LLMService:
         self.config = config
         self.config.validate()
         self.cert_path = cert_path or config.cert_path
+        self._llm_app_id = config.client_id or "UNKNOWN"
         
         # Log certificate configuration for debugging
         logger.info(f"LLMService initialized with cert_path: {self.cert_path}")
@@ -283,6 +285,7 @@ class LLMService:
             }
 
         # Use retry handler for robust completions, capturing usage for cost tracking
+        _t0 = time.perf_counter()
         try:
             result = await self._retry_handler.execute_async(
                 _completion,
@@ -292,18 +295,22 @@ class LLMService:
             write_llm_usage(
                 None,
                 job_id=job_id,
+                llm_app_id=self._llm_app_id,
                 provider="azure",
                 purpose=purpose,
                 status="FAILED",
+                duration_ms=(time.perf_counter() - _t0) * 1000,
             )
             raise
 
         write_llm_usage(
             result,
             job_id=job_id,
+            llm_app_id=self._llm_app_id,
             provider="azure",
             purpose=purpose,
             status="SUCCESS",
+            duration_ms=(time.perf_counter() - _t0) * 1000,
         )
         return result
 

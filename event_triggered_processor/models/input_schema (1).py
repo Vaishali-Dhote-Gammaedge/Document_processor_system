@@ -383,11 +383,12 @@ class ProcessingRequest(BaseModel):
         
         if not isinstance(v, str):
             raise ValueError("version must be a string")
-        
-        if not v.isdigit():
-            raise ValueError("version must be a numeric string (e.g., '1', '2', '3')")
-        
-        return v.strip()
+        normalized = v.strip().lower()
+        allowed_non_numeric = {"2e"}
+        if not (normalized.isdigit() or normalized in allowed_non_numeric):
+            raise ValueError("version must be a numeric string (e.g., '1', '2', '3') or a supported version like '2e'")
+
+        return normalized
     
     @field_validator('bu')
     @classmethod

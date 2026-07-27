@@ -44,6 +44,7 @@ class ProcessingState(TypedDict):
     file_category: Optional[str]  # "contract" or "payslip"
     language_code: Optional[str]  # Language code from request
     request_identifier: Optional[str]  # From input schema
+    total_pages: Optional[int]  # Total document pages used by v2e routing
     
     # Text extraction results (contract pipeline)
     extracted_text: Optional[str]
@@ -56,6 +57,11 @@ class ProcessingState(TypedDict):
     
     # LLM field extraction results (contract pipeline)
     llm_response: Optional[Dict[str, Any]]  # fieldValuesList structure
+
+    # ========== V2E (LARGE PDF IMAGE FLOW) FIELDS ==========
+    field_page_map: Optional[List[Dict[str, Any]]]  # v2e locate-pages output
+    v2e_page_chunks: Optional[List[List[int]]]  # planned page chunks for v2e image extraction
+    v2e_chunk_results: Optional[List[Dict[str, Any]]]  # per-chunk extraction results
     
     # Unmasked results (contract pipeline)
     unmasked_response: Optional[Dict[str, Any]]

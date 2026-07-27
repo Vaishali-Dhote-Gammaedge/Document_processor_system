@@ -189,7 +189,10 @@ async def redact_classification_text_pii_node(state: Dict[str, Any]) -> Dict[str
         # Redact PII using Gateway service
         gateway_service = GatewayRedactionService(config=config)
         decoded_text = extracted_text.encode().decode('unicode_escape')
-        redaction_result = await gateway_service.redact_async(decoded_text)
+        redaction_result = await gateway_service.redact_async(
+            decoded_text,
+            language=state.get("language_code")
+        )
 
         entity_map = {token.token_id: token.original_value for token in redaction_result.tokens}
 
@@ -381,6 +384,8 @@ Allowed values and behavior:
         # Build validation prompt
         document_context_text = document_context or "Not provided"
         category_text = document_category if document_category else "Not provided"
+        language_code = state.get("language_code", "en")
+        field_list_language_code = state.get("fieldListLanguageCode", "")
         basic_validation_prompt = (
             f"Document Category to Validate: {category_text}\n\n"
             f"Document Context: {document_context_text}\n\n"
@@ -394,7 +399,9 @@ Allowed values and behavior:
                 validation_prompt = prompt_template.format(
                     documentCategoryToValidate=document_category,
                     document_text=redacted_text,
-                    document_context=document_context if document_context else None
+                    document_context=document_context if document_context else None,
+                    language_code=language_code,
+                    field_list_language_code=field_list_language_code
                 )
             except KeyError as ke:
                 logger.warning("[validate_classification_llm_node] Prompt template format error: %s. Using basic prompt.", str(ke))
@@ -405,7 +412,9 @@ Allowed values and behavior:
         logger.info("[validate_classification_llm_node] Validation prompt prepared", extra={
             "prompt_length": len(validation_prompt)
         })
-        
+        logger.info("[validate_classification_llm_node] Validation prompt content", extra={
+            "validation_prompt": validation_prompt
+        })
         llm_response = await llm_service.chat_completion(
             messages=[
                 {

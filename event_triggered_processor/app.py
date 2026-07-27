@@ -1388,6 +1388,30 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
         return compiled_result
     
     # ========================================================================
+    # VERSION 2e: Large-PDF ImageToLLM - same output shape as version 2
+    # ========================================================================
+    elif version == "2e":
+        logger.info(f"[compile_job_results] VERSION 2e: Large-PDF imageToLLM (v2e)")
+
+        compiled_result = {
+            "bu": bu,
+            "version": version,
+            "status": overall_status,
+            "fieldValuesList": final_field_values_list
+        }
+        if all_grid_values:
+            compiled_result["gridValuesList"] = _group_grids_by_document(all_grid_values)
+        logger.info(f"[compile_job_results] Compiled VERSION 2e result", extra={
+            "job_id": job_id,
+            "bu": bu,
+            "version": version,
+            "fields_count": len(final_field_values_list),
+            "status": overall_status
+        })
+        logger.info(f"[compile_job_results] Final result: {compiled_result}")
+        return compiled_result
+
+    # ========================================================================
     # UNKNOWN VERSION: Default aggregation (fallback)
     # ========================================================================
     else:

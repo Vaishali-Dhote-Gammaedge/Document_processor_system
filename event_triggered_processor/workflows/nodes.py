@@ -22,11 +22,9 @@ from services.gateway_redaction_service import GatewayRedactionService
 from services.llm_service import LLMService
 from services.config import AzureConfig
 from prompts.extraction_prompt import EXTRACTION_PROMPT_TEMPLATE
-from prompts.field_mapping import get_extraction_type, get_aliases
 from utils import S3Helper, DynamoDBHelper
 from prompts.grid_prompt import RawTextToLLM_GRID_PROMPT
 from prompts.system_prompts import Contract_System_Prompt, RawTextToLLM_System_Prompt
-
 
 from aws_lambda_powertools import Logger
 logger = Logger(service="event-processor-v3-langgraph")
@@ -194,38 +192,20 @@ async def extract_fields_node(state: Dict[str, Any]) -> Dict[str, Any]:
         # Build fieldName → fieldKey map for post-LLM remapping (contract flow)
         field_name_to_key = {
             field.fieldName: field.fieldKey for field in field_objects
-        }
-        # Prepare field instructions for prompt with extraction type and aliases (like their working code)
+        }        # Prepare field instructions for prompt - fieldContext from payload contains type/aliases
         field_instructions = []
         for field in field_objects:
             if version == "6":
-
-                # Determine extraction type from mapping
-                extraction_type = get_extraction_type(field.fieldName)
-
-                # Get aliases from mapping
-                aliases = get_aliases(field.fieldName)
-                # Build instruction string
                 instruction = f"""
                 FieldName: "{field.fieldName}"
-                    - Type: {field.fieldType}
-                    - ExtractionType: {extraction_type}
-                    - Aliases: {", ".join(aliases) if aliases else "N/A"}"""
-            else:    
-                # Determine extraction type from mapping
-                extraction_type = get_extraction_type(field.fieldName)
-
-                # Get aliases from mapping
-                aliases = get_aliases(field.fieldName)                
-                # Build instruction string
+                    - Type: {field.fieldType}"""
+            else:
                 instruction = f"""
                 FieldKey: "{field.fieldKey}"
                 - FieldName: {field.fieldName}
-                - Type: {field.fieldType}
-                - ExtractionType: {extraction_type}
-                - Aliases: {", ".join(aliases) if aliases else "N/A"}"""
-            if field.fieldContext:  #  Attribute access
-                instruction += f"\n- Context: {field.fieldContext}"  #  Attribute access
+                - Type: {field.fieldType}"""
+            if field.fieldContext:  # fieldContext contains extraction type and aliases directly from payload
+                instruction += f"\n- Context: {field.fieldContext}"
             field_instructions.append(instruction)
         
         # Join all field instructions
@@ -344,6 +324,7 @@ async def extract_fields_node(state: Dict[str, Any]) -> Dict[str, Any]:
         # }
         user_prompt_template = PROMPT_TEMPLATE.format(
             language_code=state.get("language_code", "en"),
+            field_list_language_code=field_list_language_code,
             num_documents=1,
             fields_list=fields_list,
             field_instructions=field_instructions_str,
@@ -357,13 +338,13 @@ async def extract_fields_node(state: Dict[str, Any]) -> Dict[str, Any]:
         elif grid_list:
             grid_prompt = RawTextToLLM_GRID_PROMPT.format(
             language_code=state.get("language_code", "en"),
+            field_list_language_code=field_list_language_code,
             num_documents=1,
             fields_list=fields_list,
             field_instructions=field_instructions_str,
             document_context=document_context,
             grid_definitions=grid_definitions,
-            grid_example=', '.join(_example_parts),
-            all_grid_keys=', '.join(repr(g.get('gridKey', '')) for g in grid_list)
+            grid_example=', '.join(_example_parts),            all_grid_keys=', '.join(repr(g.get('gridKey', '')) for g in grid_list)
         )
             user_prompt = f"<|{user_prompt_template}|>\n{grid_prompt}"
 

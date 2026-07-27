@@ -12,6 +12,7 @@ from services.llm_service_bedrock import LLMService
 from services.llm_usage_logger import write_llm_usage
 from services.config import AzureConfig, BedrockConfig
 import logging
+import time
 from typing import Optional
 import traceback
 # Environment variables
@@ -58,7 +59,7 @@ def compute_image_quality_score(image: Image.Image, laplacian_reference: float =
 def enhance_image_for_text(image: Image.Image) -> Image.Image:
     """Apply a lightweight enhancement chain for OCR/LLM readability."""
     working = image.convert("RGB")
-    working = working.filter(ImageFilter.MedianFilter(size=1))  # Step 1: Denoise first
+    working = working.filter(ImageFilter.MedianFilter(size=3))  # Step 1: Denoise first
     working = ImageOps.autocontrast(working)                     # Step 2: Spread tones on clean image
     working = ImageEnhance.Sharpness(working).enhance(2.5)       # Step 3: Sharpen
     return working
@@ -363,7 +364,7 @@ async def extract_data_with_llm_async_list(image_data_list, prompt="Extract all 
         # Encode image to base64
             def image_to_data_url(image_data):
                 base64_image = base64.b64encode(image_data).decode('utf-8')
-                return f"data:image/png;base64, {base64_image}"
+                return f"data:image/png;base64,{base64_image}"
             images_b64 = [image_to_data_url(path) for path in image_data_list]
             logger.info("here is the prompt", extra= {"prompt": prompt})
                 # Build the content list for the LLM call
@@ -667,6 +668,7 @@ async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extr
             }
         
         # Make async API call
+        _t0 = time.perf_counter()
         url = f"{aigw_endpoint}/model/{bedrock_model}/{api_type}"
         headers = {
             "Authorization": f"Bearer {bearer_token}",
@@ -690,7 +692,8 @@ async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extr
                     raise Exception(f"Bedrock API call failed: {resp.status} {text}")
                 
                 response_json = await resp.json()
-        
+        _duration_ms = (time.perf_counter() - _t0) * 1000
+
         logger.info(f"Response type: {type(response_json)}")
         logger.info(f"Response content: {response_json}")
 
@@ -706,9 +709,11 @@ async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extr
                 },
             },
             job_id=job_id,
+            llm_app_id=getattr(config, "client_id", None),
             provider="bedrock",
             purpose=purpose,
             status="SUCCESS",
+            duration_ms=_duration_ms,
         )
         # Extract result from response
         result = response_json["output"]["message"]["content"][0]["text"]
@@ -728,8 +733,10 @@ async def extract_data_with_llm_async_list_bedrock(image_data_list, prompt="Extr
         write_llm_usage(
             None,
             job_id=job_id,
+            llm_app_id=getattr(config, "client_id", None) if 'config' in locals() else None,
             provider="bedrock",
             purpose=purpose,
             status="FAILED",
+            duration_ms=(time.perf_counter() - _t0) * 1000 if '_t0' in dir() else None,
         )
         return error_msg

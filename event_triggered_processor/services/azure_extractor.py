@@ -4,7 +4,10 @@ import io
 from typing import Dict, Any, Optional, Tuple
 
 from azure.ai.documentintelligence import DocumentIntelligenceClient
+from azure.ai.documentintelligence.aio import DocumentIntelligenceClient as _AsyncDIClient
 from azure.identity import ClientSecretCredential
+from azure.identity.aio import ClientSecretCredential as _AsyncClientSecretCredential
+from azure.core.pipeline.transport import AioHttpTransport
 from PIL import Image, UnidentifiedImageError
 from services.image_processing import quality_gate_enhance_image
 
@@ -43,6 +46,20 @@ class AzureDocumentIntelligenceOCR:
         self.laplacian_reference = float(os.getenv("IMG_QUALITY_LAPLACIAN_REF", "100.0"))
 
         logger.info("AzureDocumentIntelligenceOCR initialized")
+
+    def _build_linewise_content(self, result: Any) -> str:
+        """Build newline-preserving text from page lines for downstream PII detection."""
+        page_chunks = []
+        for page in (getattr(result, "pages", None) or []):
+            lines = []
+            for line in (getattr(page, "lines", None) or []):
+                text = (getattr(line, "content", "") or "").strip()
+                if text:
+                    lines.append(text)
+            if lines:
+                page_chunks.append("\n".join(lines))
+
+        return "\n\n".join(page_chunks).strip()
 
     def _normalize_image_for_azure_ocr(self, image: Image.Image) -> Tuple[Image.Image, Dict[str, Any]]:
         """Resize image to Azure-safe dimensions while preserving aspect ratio."""
@@ -251,7 +268,10 @@ class AzureDocumentIntelligenceOCR:
 
         if not use_tables:
             # Keep the original response shape unchanged for existing flows, and include the current page angle for orientation workflows.
-            content = result.content or ""
+            # Prefer linewise content when available because it preserves form structure
+            # (labels + values on separate lines), which improves PII detection quality.
+            linewise_content = self._build_linewise_content(result)
+            content = linewise_content or (result.content or "")
             page_angle = getattr(az_pages[0], "angle", 0) if az_pages else 0
             if az_pages or content:
                 pages = [{
@@ -261,6 +281,14 @@ class AzureDocumentIntelligenceOCR:
                 }]
             else:
                 pages = []
+
+            logger.info(f"Before Extraction complete for {filename}, printing the raw result", extra={"result": result, "model_id": self.model_id, "file_type": file_type, "linewise_content": linewise_content})
+            logger.info("Final extracted text from Azure OCR", extra={
+                "file_name": filename,
+                "extraction_method": "azure_document_intelligence",
+                "extracted_text": content,
+                "extracted_text_length": len(content)
+            })
             logger.info(f"Extraction complete for {filename}: {total_pages} page(s), file_type: {file_type}")
             return {
                 "filename": filename,
@@ -284,6 +312,12 @@ class AzureDocumentIntelligenceOCR:
             }]
         else:
             pages = []
+        logger.info("Final extracted text from Azure OCR", extra={
+            "file_name": filename,
+            "extraction_method": "azure_document_intelligence_markdown",
+            "extracted_text": markdown_content,
+            "extracted_text_length": len(markdown_content)
+        })
         logger.info(f"Extraction with markdown tables complete for {filename}: {total_pages} page(s), content_length: {len(markdown_content)}")
         return {
             "filename": filename,
@@ -340,20 +374,35 @@ class AzureDocumentIntelligenceOCR:
                 "reason": normalization_meta.get("reason", "within_limits")
             })
 
+        # Use the async Azure DI client so concurrent calls (from asyncio.gather) each get
+        # their own aiohttp session — avoids the shared non-thread-safe requests.Session
+        # that serialized parallel requests through the sync client.
+        # SSL verification is disabled to work around corporate proxy / Lambda cert issues.
         try:
-            poller = await asyncio.to_thread(
-                self.client.begin_analyze_document,
-                self.model_id,
-                body=normalized_bytes,
-                content_type="application/octet-stream"
+            ssl_verify = os.getenv("AZURE_SSL_VERIFY", "false").lower() != "false"
+            transport = AioHttpTransport(connection_verify=ssl_verify)
+            async_credential = _AsyncClientSecretCredential(
+                tenant_id=os.getenv("AZURE_TENANT_ID"),
+                client_id=os.getenv("AZURE_OCR_CLIENT_ID"),
+                client_secret=os.getenv("AZURE_OCR_CLIENT_SECRET"),
+                connection_verify=ssl_verify
             )
-            result = await asyncio.to_thread(poller.result)
+            async with _AsyncDIClient(
+                self.endpoint,
+                async_credential,
+                transport=transport
+            ) as async_client:
+                poller = await async_client.begin_analyze_document(
+                    self.model_id,
+                    body=normalized_bytes,
+                    content_type="application/octet-stream"
+                )
+                result = await poller.result()
         except Exception as e:
             logger.error(f"[extract_with_polygons_from_bytes] Azure DI extraction failed for {filename}: {e}")
             raise
 
         pages = []
-        full_text_parts = []
 
         for az_page in (result.pages or []):
             page_number = az_page.page_number
@@ -403,8 +452,9 @@ class AzureDocumentIntelligenceOCR:
                     "polygon": norm_polygon,
                     "spans": []
                 })
-                if line_text:
-                    full_text_parts.append(line_text)
+                pass  # polygon lines stored above; full_text built below
+
+            page_angle = getattr(az_page, "angle", 0) or 0
 
             pages.append({
                 "page_number": page_number,
@@ -412,13 +462,16 @@ class AzureDocumentIntelligenceOCR:
                 "height": page_height,
                 "unit": "normalized",
                 "words": words,
-                "lines": lines
+                "lines": lines,
+                "angle": page_angle
             })
 
             logger.info(f"[extract_with_polygons_from_bytes] Page {page_number}: "
-                        f"{len(words)} words, {len(lines)} lines")
+                        f"{len(words)} words, {len(lines)} lines, angle={page_angle}")
 
-        full_text = "\n".join(full_text_parts)
+        # Use linewise content (same as extract_from_bytes) so page structure is preserved
+        # with \n\n between pages, giving PII regexes clear label/value separation.
+        full_text = self._build_linewise_content(result)
         logger.info(f"[extract_with_polygons_from_bytes] Complete: {len(pages)} page(s), "
                     f"{len(full_text)} chars for {filename}")
 

@@ -13,6 +13,7 @@ import json
 import time
 import io
 import base64
+import asyncio
 import os
 import boto3
 import re
@@ -52,6 +53,8 @@ AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT = os.environ.get(
     'https://form-rpa-blueprism-weu-nonprod.cognitiveservices.azure.com'
 )
 SAVE_MASKED_IMAGE_VERSION2 = os.environ.get('SAVE_MASKED_IMAGE_VERSION2', 'true').lower() == 'true'
+# Max pages sent to the LLM as images (version 2)
+MAX_PAGES_PER_LLM = int(os.environ.get('MAX_PAGES_PER_LLM', '5'))
 
 dynamodb_helper = DynamoDBHelper(region_name=AWS_REGION)
 s3_helper = S3Helper(region_name=AWS_REGION)
@@ -114,7 +117,7 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
         logger.info("[node1_ocr_extraction] Detected input type", extra={
             "document_id": document_id,
             "is_pdf": is_pdf,
-            "pdf_max_pages": 3
+            "pdf_max_pages": MAX_PAGES_PER_LLM
         })
 
         page_data: List[Dict[str, Any]] = []
@@ -131,110 +134,108 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
 
             azure_ocr = AzureDocumentIntelligenceOCR()
 
-            # Load PIL images (needed for masking in node4 regardless of OCR engine)
-            num_pages_to_load = 3 if is_pdf else 1
-            try:
-                page_images = _load_page_images(file_bytes, num_pages=num_pages_to_load)
-                if not page_images:
-                    raise ValueError("No pages loaded from file")
-                logger.info("[node1_ocr_extraction] Pages loaded for masking", extra={
+            if is_pdf:
+                # ----------------------------------------------------------------
+                # PDF path: submit the WHOLE PDF as a SINGLE Azure DI call and
+                # render PIL images with fitz concurrently.
+                # 3 separate page-image calls → 1 multi-page call  (3× fewer round trips)
+                # Azure DI + fitz run in parallel → dominated by the single Azure DI call.
+                # ----------------------------------------------------------------
+                pdf_filename = os.path.basename(s3_key) or "document.pdf"
+                logger.info("[node1_ocr_extraction] PDF: submitting full document to Azure DI (single call) + rendering images with fitz concurrently", extra={
                     "document_id": document_id,
-                    "pages_loaded": len(page_images)
-                })
-            except Exception as e:
-                logger.error("[node1_ocr_extraction] Failed loading page images", extra={
-                    "document_id": document_id,
-                    "error": str(e)
-                }, exc_info=True)
-                raise
-
-            for page_info in page_images:
-                page_number = page_info["page_number"]
-                image = page_info["image"]
-
-                # Angle correction via Azure DI page angle 
-                image, angle_meta = await _correct_image_orientation_via_azure(
-                    image=image,
-                    document_id=document_id,
-                    azure_ocr=azure_ocr,
-                    page_number=page_number
-                )
-                logger.info("[node1_ocr_extraction] Angle correction applied", extra={
-                    "document_id": document_id,
-                    "page_number": page_number,
-                    **angle_meta
+                    "pdf_filename": pdf_filename
                 })
 
-                # apply quality-gated enhancement  and reuse this image downstream.
-                processed_image, quality_meta = quality_gate_enhance_image(
-                    image=image,
-                    threshold=float(os.getenv("IMG_QUALITY_THRESHOLD", "0.5")),
-                    laplacian_reference=float(os.getenv("IMG_QUALITY_LAPLACIAN_REF", "100.0")),
-                    context="v2_shared_preprocess",
-                    document_id=document_id,
-                )
-                logger.info("[node1_ocr_extraction] Applied shared enhancement for Azure page", extra={
-                    "document_id": document_id,
-                    "page_number": page_number,
-                    "quality_score": quality_meta.get("quality_score"),
-                    "laplacian_variance": quality_meta.get("laplacian_variance"),
-                    "threshold": quality_meta.get("threshold"),
-                    "enhanced": quality_meta.get("enhanced")
-                })
-
-                # Convert page image to PNG bytes for Azure DI
-                img_buffer = io.BytesIO()
-                processed_image.save(img_buffer, format="PNG")
-                image_bytes = img_buffer.getvalue()
-
-                logger.info("[node1_ocr_extraction] Calling Azure Document Intelligence OCR", extra={
-                    "document_id": document_id,
-                    "page_number": page_number,
-                    "image_bytes_size": len(image_bytes)
-                })
+                ocr_coro = azure_ocr.extract_with_polygons_from_bytes(file_bytes, pdf_filename)
+                images_coro = asyncio.to_thread(_load_page_images, file_bytes, MAX_PAGES_PER_LLM)
 
                 try:
-                    ocr_result = await azure_ocr.extract_with_polygons_from_bytes(
-                        image_bytes, f"page_{page_number}.png"
-                    )
-                except Exception as az_e:
-                    logger.error("[node1_ocr_extraction] Azure DI OCR failed", extra={
+                    ocr_result, page_images = await asyncio.gather(ocr_coro, images_coro)
+                except Exception as e:
+                    logger.error("[node1_ocr_extraction] Azure DI or fitz rendering failed", extra={
                         "document_id": document_id,
-                        "page_number": page_number,
-                        "error": str(az_e),
-                        "error_type": type(az_e).__name__
+                        "error": str(e)
                     }, exc_info=True)
                     raise
 
-                # Azure DI returns one page per image call — take index 0
-                az_pages = ocr_result.get("pages", [])
-                if az_pages:
-                    az_page = az_pages[0]
-                    words = az_page.get("words", [])
-                    lines = az_page.get("lines", [])
-                else:
-                    words, lines = [], []
+                if not page_images:
+                    raise ValueError("No pages loaded from PDF")
 
-                for line in lines:
-                    if line.get("content"):
-                        full_text_parts.append(line["content"])
+                pil_by_page = {p["page_number"]: p["image"] for p in page_images}
 
-                page_data.append({
-                    "page_number": page_number,
-                    "width": processed_image.width,
-                    "height": processed_image.height,
-                    "unit": "pixel",   # polygons are normalized 0-1; node4 scales by img_w/img_h
-                    "words": words,
-                    "lines": lines
-                })
-                all_page_images.append({"page_number": page_number, "image": processed_image})
+                for az_page_data in ocr_result.get("pages", []):
+                    page_number = az_page_data["page_number"]
+                    words = az_page_data.get("words", [])
+                    lines = az_page_data.get("lines", [])
 
-                logger.info("[node1_ocr_extraction] Azure OCR page completed", extra={
-                    "document_id": document_id,
-                    "page_number": page_number,
-                    "num_words": len(words),
-                    "num_lines": len(lines)
-                })
+                    pil_image = pil_by_page.get(page_number)
+                    if pil_image is None:
+                        logger.warning("[node1_ocr_extraction] No PIL image for page %d — skipping", page_number, extra={"document_id": document_id})
+                        continue
+
+                    # Quality-gate enhancement (geometry-preserving — polygons still valid)
+                    processed_image, quality_meta = quality_gate_enhance_image(
+                        image=pil_image,
+                        threshold=float(os.getenv("IMG_QUALITY_THRESHOLD", "0.5")),
+                        laplacian_reference=float(os.getenv("IMG_QUALITY_LAPLACIAN_REF", "100.0")),
+                        context="v2_shared_preprocess",
+                        document_id=document_id,
+                    )
+                    logger.info("[node1_ocr_extraction] Azure OCR page processed", extra={
+                        "document_id": document_id,
+                        "page_number": page_number,
+                        "num_words": len(words),
+                        "num_lines": len(lines),
+                        "quality_enhanced": quality_meta.get("enhanced"),
+                    })
+
+                    page_text = "\n".join(line["content"] for line in lines if line.get("content"))
+                    if page_text:
+                        full_text_parts.append(page_text)
+
+                    page_data.append({
+                        "page_number": page_number,
+                        "width": processed_image.width,
+                        "height": processed_image.height,
+                        "unit": "pixel",
+                        "words": words,
+                        "lines": lines,
+                    })
+                    all_page_images.append({"page_number": page_number, "image": processed_image})
+
+                # Fallback: use Azure DI's consolidated full_text if no per-line text was built
+                if not full_text_parts and ocr_result.get("full_text"):
+                    full_text_parts.append(ocr_result["full_text"])
+
+            else:
+                # ----------------------------------------------------------------
+                # Single image path: quality-gate + single Azure DI call
+                # (no parallelism needed for one page)
+                # ----------------------------------------------------------------
+                try:
+                    page_images = _load_page_images(file_bytes, num_pages=1)
+                    if not page_images:
+                        raise ValueError("No pages loaded from file")
+                    logger.info("[node1_ocr_extraction] Pages loaded for masking", extra={
+                        "document_id": document_id,
+                        "pages_loaded": len(page_images)
+                    })
+                except Exception as e:
+                    logger.error("[node1_ocr_extraction] Failed loading page image", extra={
+                        "document_id": document_id,
+                        "error": str(e)
+                    }, exc_info=True)
+                    raise
+                
+
+                page_data_item, page_image_item, page_text = await _process_single_page_azure(
+                    page_images[0], azure_ocr, document_id
+                )
+                if page_text:
+                    full_text_parts.append(page_text)
+                page_data.append(page_data_item)
+                all_page_images.append(page_image_item)
 
         # ======================================================================
         # AWS TEXTRACT PATH (default)
@@ -247,9 +248,9 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
             textract = boto3.client("textract", region_name=AWS_REGION)
 
             if is_pdf:
-                # 2a) PDF: convert up to 3 pages to images
+                # 2a) PDF: convert up to MAX_PAGES_PER_LLM pages to images
                 try:
-                    page_images = _load_page_images(file_bytes, num_pages=3)
+                    page_images = _load_page_images(file_bytes, num_pages=MAX_PAGES_PER_LLM)
                     if not page_images:
                         raise ValueError("No pages loaded from PDF")
                     logger.info("[node1_ocr_extraction] PDF converted to page images", extra={
@@ -264,87 +265,24 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
                     }, exc_info=True)
                     raise
 
-                # 3a) Send each page (max 3) to Textract
-                for page_info in page_images:
-                    page_number = page_info["page_number"]
-                    image = page_info["image"]
+                # 3a) Process all PDF pages in parallel via asyncio.to_thread
+                logger.info("[node1_ocr_extraction] Processing %d Textract page(s) in parallel", len(page_images), extra={"document_id": document_id})
+                page_results = await asyncio.gather(
+                    *[
+                        _process_single_page_textract(
+                            page_info, textract, document_id, s3_key, len(file_bytes)
+                        )
+                        for page_info in page_images
+                    ]
+                )
 
-                    # Convert the page image to PNG bytes for Textract
-                    img_buffer = io.BytesIO()
-                    image.save(img_buffer, format="PNG")
-                    image_bytes = img_buffer.getvalue()
-
-                    logger.info("[node1_ocr_extraction] Prepared Textract payload (PDF page)", extra={
-                        "document_id": document_id,
-                        "page_number": page_number,
-                        "payload_source": "pdf_page_png_bytes",
-                        "page_size": getattr(image, "size", None),
-                        "page_mode": getattr(image, "mode", None),
-                        "textract_payload_size_bytes": len(image_bytes)
-                    })
-
-                    logger.info("[node1_ocr_extraction] Calling Textract.detect_document_text", extra={
-                        "document_id": document_id,
-                        "page_number": page_number,
-                        "image_bytes_size": len(image_bytes)
-                    })
-
-                    try:
-                        response = textract.detect_document_text(Document={"Bytes": image_bytes})
-                    except Exception as tex_e:
-                        logger.error("[node1_ocr_extraction] Textract.detect_document_text failed", extra={
-                            "document_id": document_id,
-                            "page_number": page_number,
-                            "error": str(tex_e),
-                            "error_type": type(tex_e).__name__,
-                            "s3_key": s3_key,
-                            "file_size_bytes": len(file_bytes),
-                            "image_bytes_size": len(image_bytes),
-                            "payload_source": "pdf_page_png_bytes"
-                        }, exc_info=True)
-                        raise
-
-                    # Parse Textract response blocks
-                    words: List[Dict[str, Any]] = []
-                    lines: List[Dict[str, Any]] = []
-
-                    for block in response.get("Blocks", []):
-                        if block.get("BlockType") == "LINE":
-                            polygon = []
-                            for point in block.get("Geometry", {}).get("Polygon", []) or []:
-                                polygon.extend([point.get("X"), point.get("Y")])
-                            text = block.get("Text", "")
-                            lines.append({"content": text, "polygon": polygon, "spans": []})
-                            if text:
-                                full_text_parts.append(text)
-
-                        elif block.get("BlockType") == "WORD":
-                            polygon = []
-                            for point in block.get("Geometry", {}).get("Polygon", []) or []:
-                                polygon.extend([point.get("X"), point.get("Y")])
-                            words.append({
-                                "content": block.get("Text", ""),
-                                "polygon": polygon,
-                                "confidence": block.get("Confidence"),
-                                "span": None
-                            })
-
-                    page_data.append({
-                        "page_number": page_number,
-                        "width": image.width,
-                        "height": image.height,
-                        "unit": "pixel",
-                        "words": words,
-                        "lines": lines
-                    })
-                    all_page_images.append({"page_number": page_number, "image": image})
-
-                    logger.info("[node1_ocr_extraction] Page OCR completed", extra={
-                        "document_id": document_id,
-                        "page_number": page_number,
-                        "num_words": len(words),
-                        "num_lines": len(lines)
-                    })
+                # Collect results in ascending page order
+                for page_data_item, page_image_item, text_lines in sorted(
+                    page_results, key=lambda r: r[0]["page_number"]
+                ):
+                    full_text_parts.extend(text_lines)
+                    page_data.append(page_data_item)
+                    all_page_images.append(page_image_item)
 
             else:
                 # 2b) Image: only one page; send ORIGINAL BYTES to Textract
@@ -605,6 +543,7 @@ async def node3_pii_polygon_mapping(state: ProcessingState) -> ProcessingState:
         for token in redaction_result.tokens:
             original_value = token.original_value
             token_id = token.token_id
+            matched_count_before = len(pii_polygon_map)
 
             for page in ocr_result.get("pages", []):
                 page_num = page["page_number"]
@@ -614,7 +553,7 @@ async def node3_pii_polygon_mapping(state: ProcessingState) -> ProcessingState:
                 # Word-level: ONLY for single-word PII, exact match only
                 if is_single_word:
                     for word in page.get("words", []):
-                        if word["content"].lower().strip() == original_value.lower().strip():
+                        if _text_match(original_value, word.get("content", ""), fuzzy=False):
                             pii_polygon_map.append({
                                 "token_id": token_id,
                                 "original_value": original_value,
@@ -625,10 +564,10 @@ async def node3_pii_polygon_mapping(state: ProcessingState) -> ProcessingState:
                                 "match_type": "word"
                             })
 
-                # Line-level: exact match for multi-word PII
+                # Line-level: fuzzy match for multi-word PII
                 else:
                     for line in page.get("lines", []):
-                        if original_value.lower().strip() in line["content"].lower().strip():
+                        if _text_match(original_value, line.get("content", ""), fuzzy=True):
                             pii_polygon_map.append({
                                 "token_id": token_id,
                                 "original_value": original_value,
@@ -638,8 +577,56 @@ async def node3_pii_polygon_mapping(state: ProcessingState) -> ProcessingState:
                                 "content": line["content"],
                                 "match_type": "line"
                             })
+                    # Fallback: if no line matched, try matching each individual word of
+                    # the PII value (handles OCR layouts where the value spans multiple
+                    # lines or each character box is a separate OCR line/word).
+                    if len(pii_polygon_map) == matched_count_before:
+                        for pii_word in pii_words:
+                            if len(pii_word) <= 1:
+                                continue  # skip single chars to avoid false positives
+                            for word in page.get("words", []):
+                                if _text_match(pii_word, word.get("content", ""), fuzzy=False):
+                                    pii_polygon_map.append({
+                                        "token_id": token_id,
+                                        "original_value": original_value,
+                                        "entity_type": token.category,
+                                        "page_number": page_num,
+                                        "polygon": word["polygon"],
+                                        "content": word["content"],
+                                        "match_type": "word_fallback"
+                                    })
+
+            # Log any token that found no polygon match at all
+            if len(pii_polygon_map) == matched_count_before:
+                all_line_contents = [
+                    line.get("content", "")
+                    for page in ocr_result.get("pages", [])
+                    for line in page.get("lines", [])
+                ]
+                logger.warning(
+                    f"[node3] NO POLYGON MATCH for token={token_id!r} value={original_value!r} "
+                    f"category={token.category}",
+                    extra={
+                        "token_id": token_id,
+                        "original_value": original_value,
+                        "category": str(token.category),
+                        "ocr_lines_sample": all_line_contents[:20],
+                    }
+                )
         
         elapsed_ms = (time.time() - start_time) * 1000
+
+        logger.info("=" * 80)
+        logger.info(">>> FINAL EXTRACTED ENTITIES WE ARE MASKING <<<")
+        logger.info("=" * 80)
+        for item in pii_polygon_map:
+            logger.info(
+                f"  TOKEN={item['token_id']}  VALUE={item['original_value']!r}"
+                f"  TYPE_VAL2={item['entity_type']}  PAGE={item['page_number']}"
+                f"  MATCH={item['match_type']}  CONTENT={item['content']!r}"
+            )
+        logger.info(f"  TOTAL: {len(pii_polygon_map)} polygon region(s) to mask")
+        logger.info("=" * 80)
         
         logger.info("[node3_pii_polygon_mapping] Polygon mapping completed", extra={
             "num_pii_tokens": len(redaction_result.tokens),
@@ -749,7 +736,15 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                             font = ImageFont.truetype("arial.ttf", size=font_size)
                         except Exception:
                             font = ImageFont.load_default(size=font_size)
-                        draw.text((left_x, mid_y), token_id, fill="white", font=font, anchor="lm")
+                        spaced_token = " ".join(str(token_id))
+                        text_bbox = draw.textbbox((left_x, mid_y), spaced_token, font=font, anchor="lm")
+                        box_pad = 2
+                        box_x0 = max(0, int(min(min(xs), text_bbox[0]) - box_pad))
+                        box_y0 = max(0, int(min(min(ys), text_bbox[1]) - box_pad))
+                        box_x1 = min(img_w, int(max(max(xs), text_bbox[2]) + box_pad))
+                        box_y1 = min(img_h, int(max(max(ys), text_bbox[3]) + box_pad))
+                        draw.rectangle([(box_x0, box_y0), (box_x1, box_y1)], fill="black", outline="black")
+                        draw.text((left_x, mid_y), spaced_token, fill="white", font=font, anchor="lm")
                     except Exception as e:
                         logger.warning(f"[node4_image_masking] Failed to overlay token text: {e}")
                     # --------------------------------------------------------
@@ -794,9 +789,11 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
             version = state.get("version", "")
             job_id = state.get("job_id", "unknown")
             
-            if SAVE_MASKED_IMAGE_VERSION2 and version == "2":
+            if SAVE_MASKED_IMAGE_VERSION2 and version in ("2", "2e"):
                 try:
-                    s3_key_masked = f"masked_images/{job_id}/page-{page_num}-masked.jpg"
+                    original_pages = state.get("chunk_original_pages")
+                    real_page_num = original_pages[page_num - 1] if original_pages and page_num <= len(original_pages) else page_num
+                    s3_key_masked = f"masked_images/{job_id}/page-{real_page_num}-masked.jpg"
                     s3_helper.upload_file(
                         bucket=state.get("s3_bucket"),
                         key=s3_key_masked,
@@ -815,6 +812,7 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                     logger.warning(f"[node4_image_masking] Failed to upload masked image to S3: {s3_error}")
 
             masked_image_urls.append(f"data:image/jpeg;base64,{img_base64}")
+            masked_images.append({"page_number": page_num, "image": save_image})
             logger.info("[node4_image_masking] Masked page", extra={
                 "page_number": page_num,
                 "num_masked_regions": len(page_polygons)
@@ -949,8 +947,8 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
                 
                 # Build instruction string
                 instruction = f"""
-                    FieldKey: "{field.fieldKey}"
-                    - FieldName: {field.fieldName}
+                    FieldKey: "{field.fieldKey}" (reference only — DO NOT use as the JSON output key)
+                    - FieldName: {field.fieldName} (MUST use this exact string as the JSON output key)
                     - Type: {field.fieldType}
                     - ExtractionType: {extraction_type}
                     - Aliases: {", ".join(aliases) if aliases else "N/A"}"""
@@ -1095,6 +1093,9 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
             
             logger.debug(f"[node5_vision_llm_extraction] Added image {idx + 1}/{len(masked_image_urls)}")
         
+            
+            logger.debug(f"[node5_vision_llm_extraction] Added image {idx + 1}/{len(masked_image_urls)}")
+        
         messages = [
             {"role": "system", "content": ImageToLLM_System_Prompt},
             {"role": "user", "content": content}
@@ -1130,17 +1131,35 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
         
         if not response_content or response_content.strip() == "":
             raise ValueError("Vision LLM returned empty response")
-        
+
+        cleaned_response = response_content.strip()
+
+        if cleaned_response.startswith("```"):
+            cleaned_response = re.sub(r"^```json\s*", "", cleaned_response)
+            cleaned_response = re.sub(r"\s*```$", "", cleaned_response)
+
         try:
-            extracted_data = json.loads(response_content)
+            extracted_data = json.loads(cleaned_response)
         except json.JSONDecodeError as e:
             logger.error(f"[node5_vision_llm_extraction] Failed to parse Vision LLM response: {str(e)}")
             raise ValueError(f"Vision LLM response is not valid JSON: {str(e)}")
-        logger.info("[node5_vision_llm_extraction] Vision LLM raw response", extra={
-            "vision_response": vision_response,
-            "response_content_preview": response_content[:300] if isinstance(response_content, str) else str(response_content)[:300],
-            "extracted_data_preview": str(extracted_data)[:300]
-        })
+
+        if isinstance(extracted_data, list):
+            normalized_data = {}
+            for item in extracted_data:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("gridValuesList"), list):
+                    normalized_data.setdefault("gridValuesList", []).extend(item.get("gridValuesList", []))
+                    item = {k: v for k, v in item.items() if k != "gridValuesList"}
+                normalized_data.update(item)
+            extracted_data = normalized_data
+
+        if not isinstance(extracted_data, dict):
+            raise ValueError(
+                f"Vision LLM response must be a JSON object, got {type(extracted_data).__name__}"
+            )
+
         elapsed_ms = (time.time() - start_time) * 1000
         
         # Count non-empty extractions
@@ -1559,17 +1578,238 @@ def _text_match(search_text: str, target_text: str, fuzzy: bool = True) -> bool:
     """
     Check if search_text matches target_text (case-insensitive, with optional fuzzy matching).
     """
-    search_lower = search_text.lower().strip()
-    target_lower = target_text.lower().strip()
+    search_lower = re.sub(r"\s+", " ", (search_text or "").lower()).strip()
+    target_lower = re.sub(r"\s+", " ", (target_text or "").lower()).strip()
+
+    # OCR-safe normalized forms (remove punctuation and spacing noise).
+    search_compact = re.sub(r"[^a-z0-9]", "", search_lower)
+    target_compact = re.sub(r"[^a-z0-9]", "", target_lower)
     
     if search_lower == target_lower:
+        return True
+
+    if search_compact and target_compact and search_compact == target_compact:
         return True
     
     if fuzzy and search_lower in target_lower:
         return True
 
+    if fuzzy and search_compact and target_compact and search_compact in target_compact:
+        return True
+
     
     return False
+    
+
+async def _process_single_page_azure(
+    page_info: Dict[str, Any],
+    azure_ocr: 'AzureDocumentIntelligenceOCR',
+    document_id: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any], str]:
+    """
+    Process one page with Azure DI OCR: quality-gate (CPU) then a single Azure DI call
+    that returns both polygon data and the page angle.  If the detected angle is significant
+    a second call is made on the rotated image — this is rare and still runs in parallel with
+    other pages, so total wall-clock time stays low.
+
+    Returns:
+        (page_data_item, page_image_entry, page_text)
+    """
+    page_number = page_info["page_number"]
+    image = page_info["image"]
+    min_angle_threshold = float(os.getenv("MIN_AZURE_ANGLE_THRESHOLD", "0.5"))
+
+    # CPU-only quality-gate enhancement
+    processed_image, quality_meta = quality_gate_enhance_image(
+        image=image,
+        threshold=float(os.getenv("IMG_QUALITY_THRESHOLD", "0.5")),
+        laplacian_reference=float(os.getenv("IMG_QUALITY_LAPLACIAN_REF", "100.0")),
+        context="v2_shared_preprocess",
+        document_id=document_id,
+    )
+    logger.info("[_process_single_page_azure] Quality gate applied", extra={
+        "document_id": document_id,
+        "page_number": page_number,
+        "quality_score": quality_meta.get("quality_score"),
+        "enhanced": quality_meta.get("enhanced"),
+    })
+
+    # Convert to PNG bytes
+    img_buffer = io.BytesIO()
+    processed_image.save(img_buffer, format="PNG")
+    image_bytes = img_buffer.getvalue()
+
+    # Single Azure DI call — returns polygons AND page angle (replaces separate angle probe)
+    logger.info("[_process_single_page_azure] Calling Azure DI OCR (combined angle+polygons)", extra={
+        "document_id": document_id,
+        "page_number": page_number,
+        "image_bytes_size": len(image_bytes),
+    })
+    try:
+        ocr_result = await azure_ocr.extract_with_polygons_from_bytes(
+            image_bytes, f"page_{page_number}.png"
+        )
+    except Exception as az_e:
+        logger.error("[_process_single_page_azure] Azure DI OCR failed", extra={
+            "document_id": document_id,
+            "page_number": page_number,
+            "error": str(az_e),
+            "error_type": type(az_e).__name__,
+        }, exc_info=True)
+        raise
+
+    az_pages = ocr_result.get("pages", [])
+    detected_angle = float(az_pages[0].get("angle", 0) or 0) if az_pages else 0.0
+
+    # If rotation is significant, rotate the image and re-OCR once (still runs in parallel
+    # with other pages so wall-clock cost is the same as a single sequential pass)
+    if abs(detected_angle) >= min_angle_threshold:
+        logger.info("[_process_single_page_azure] Significant angle detected — rotating and re-running OCR", extra={
+            "document_id": document_id,
+            "page_number": page_number,
+            "detected_angle": detected_angle,
+        })
+        processed_image = processed_image.rotate(
+            detected_angle, expand=True, resample=Image.Resampling.BICUBIC
+        )
+        img_buffer = io.BytesIO()
+        processed_image.save(img_buffer, format="PNG")
+        image_bytes = img_buffer.getvalue()
+        try:
+            ocr_result = await azure_ocr.extract_with_polygons_from_bytes(
+                image_bytes, f"page_{page_number}_rotated.png"
+            )
+        except Exception as az_e:
+            logger.error("[_process_single_page_azure] Azure DI OCR (post-rotation) failed", extra={
+                "document_id": document_id,
+                "page_number": page_number,
+                "error": str(az_e),
+            }, exc_info=True)
+            raise
+        az_pages = ocr_result.get("pages", [])
+    else:
+        logger.info("[_process_single_page_azure] No significant rotation", extra={
+            "document_id": document_id,
+            "page_number": page_number,
+            "detected_angle": detected_angle,
+        })
+
+    if az_pages:
+        az_page = az_pages[0]
+        words = az_page.get("words", [])
+        lines = az_page.get("lines", [])
+    else:
+        words, lines = [], []
+
+    page_text = ocr_result.get("full_text") or "\n".join(
+        line["content"] for line in lines if line.get("content")
+    )
+
+    logger.info("[_process_single_page_azure] Page completed", extra={
+        "document_id": document_id,
+        "page_number": page_number,
+        "num_words": len(words),
+        "num_lines": len(lines),
+        "angle_corrected": abs(detected_angle) >= min_angle_threshold,
+    })
+
+    page_data_item = {
+        "page_number": page_number,
+        "width": processed_image.width,
+        "height": processed_image.height,
+        "unit": "pixel",
+        "words": words,
+        "lines": lines,
+    }
+    page_image_item = {"page_number": page_number, "image": processed_image}
+    return page_data_item, page_image_item, page_text
+
+
+async def _process_single_page_textract(
+    page_info: Dict[str, Any],
+    textract_client: Any,
+    document_id: str,
+    s3_key: str,
+    file_bytes_len: int,
+) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
+    """
+    Process one page with AWS Textract OCR using asyncio.to_thread so multiple pages
+    can run concurrently without blocking the event loop.
+
+    Returns:
+        (page_data_item, page_image_entry, text_lines)
+    """
+    page_number = page_info["page_number"]
+    image = page_info["image"]
+
+    img_buffer = io.BytesIO()
+    image.save(img_buffer, format="PNG")
+    image_bytes = img_buffer.getvalue()
+
+    logger.info("[_process_single_page_textract] Calling Textract", extra={
+        "document_id": document_id,
+        "page_number": page_number,
+        "image_bytes_size": len(image_bytes),
+    })
+
+    try:
+        response = await asyncio.to_thread(
+            textract_client.detect_document_text,
+            Document={"Bytes": image_bytes}
+        )
+    except Exception as tex_e:
+        logger.error("[_process_single_page_textract] Textract failed", extra={
+            "document_id": document_id,
+            "page_number": page_number,
+            "error": str(tex_e),
+            "error_type": type(tex_e).__name__,
+            "s3_key": s3_key,
+            "file_size_bytes": file_bytes_len,
+            "image_bytes_size": len(image_bytes),
+        }, exc_info=True)
+        raise
+
+    words: List[Dict[str, Any]] = []
+    lines: List[Dict[str, Any]] = []
+    text_lines: List[str] = []
+
+    for block in response.get("Blocks", []):
+        if block.get("BlockType") == "LINE":
+            polygon = []
+            for point in block.get("Geometry", {}).get("Polygon", []) or []:
+                polygon.extend([point.get("X"), point.get("Y")])
+            text = block.get("Text", "")
+            lines.append({"content": text, "polygon": polygon, "spans": []})
+            if text:
+                text_lines.append(text)
+        elif block.get("BlockType") == "WORD":
+            polygon = []
+            for point in block.get("Geometry", {}).get("Polygon", []) or []:
+                polygon.extend([point.get("X"), point.get("Y")])
+            words.append({
+                "content": block.get("Text", ""),
+                "polygon": polygon,
+                "confidence": block.get("Confidence"),
+                "span": None,
+            })
+
+    logger.info("[_process_single_page_textract] Page completed", extra={
+        "document_id": document_id,
+        "page_number": page_number,
+        "num_words": len(words),
+        "num_lines": len(lines),
+    })
+
+    page_data_item = {
+        "page_number": page_number,
+        "width": image.width,
+        "height": image.height,
+        "unit": "pixel",
+        "words": words,
+        "lines": lines,
+    }
+    page_image_item = {"page_number": page_number, "image": image}
+    return page_data_item, page_image_item, text_lines
     
 
 async def _correct_image_orientation_via_azure(
@@ -1634,11 +1874,8 @@ def _load_page_images(file_bytes: bytes, num_pages: int) -> List[Dict[str, Any]]
         "file_size_bytes": len(file_bytes),
         "expected_pages": num_pages
     })
-    if num_pages > 3:
-        logger.info(f"total pages is {num_pages} but only 3 pages can be analyzed")
-    else:
-        logger.info("Pdf has been uploaded and converted to Image max 3 pages allowed")
-
+    logger.info(f"[_load_page_images] Will load up to {num_pages} pages from the document")
+    
     try:
         # Try PDF with fitz
         doc = fitz.open(stream=file_bytes, filetype="pdf")

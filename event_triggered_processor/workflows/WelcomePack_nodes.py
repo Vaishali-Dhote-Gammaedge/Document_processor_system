@@ -445,7 +445,10 @@ async def redact_AutoClassification_pii_node(state: Dict[str, Any]) -> Dict[str,
         # Redact PII using Gateway service
         gateway_service = GatewayRedactionService(config=config)
         decoded_text = extracted_text.encode().decode('unicode_escape')
-        redaction_result = await gateway_service.redact_async(decoded_text)
+        redaction_result = await gateway_service.redact_async(
+            decoded_text,
+            language=state.get("language_code")
+        )
 
         # Log redaction statistics
         entity_count = len(redaction_result.tokens)
@@ -604,6 +607,8 @@ async def classify_AutoClassification_llm_node(state: Dict[str, Any]) -> Dict[st
 
         has_category_list = bool(category_list)
         document_context = state.get("document_context")
+        language_code = state.get("language_code", "en")
+        field_list_language_code = state.get("fieldListLanguageCode", "")
         logger.info("Document Context : %s",document_context)
         
         descriptions_count = sum(1 for kg in intents if kg.get("category") and kg.get("categoryDescription"))
@@ -628,7 +633,9 @@ async def classify_AutoClassification_llm_node(state: Dict[str, Any]) -> Dict[st
                 "doc_type": doc_types_str,
                 "doc_type_context": doc_type_context,
                 "document_text": redacted_text,
-                "document_context": document_context
+                "document_context": document_context,
+                "language_code": language_code,
+                "field_list_language_code": field_list_language_code
             }
             
             logger.info("Document Context : %s",document_context)

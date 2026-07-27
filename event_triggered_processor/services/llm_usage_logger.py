@@ -7,9 +7,10 @@ errors are caught and the function just returns False.
 """
 
 import os
+import time
 import uuid
 from datetime import datetime, timedelta
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Union
 
 import boto3
 from botocore.exceptions import ClientError
@@ -31,14 +32,17 @@ def write_llm_usage(
     response: Optional[Dict[str, Any]] = None,
     *,
     job_id: Optional[str] = None,
+    llm_app_id: Optional[str] = None,
     provider: str = "azure",
     purpose: Optional[str] = None,
     status: str = "SUCCESS",
+    duration_ms: Optional[Union[int, float]] = None,
 ) -> bool:
     """
     Write one LLM usage row to DynamoDB. Returns True on success, False otherwise.
 
     response: dict from chat_completion (None on a failed call).
+    duration_ms: wall-clock time in milliseconds for the LLM API call.
     """
     if not llm_usage_table:
         logger.warning("LLM usage table not configured (LLM_USAGE_TABLE unset)")
@@ -63,16 +67,21 @@ def write_llm_usage(
             "status": status,                       # SUCCESS / FAILED
             "expires_at": expires_at,
             "job_id": job_id or "UNKNOWN",          # always present
+            "llm_app_id": llm_app_id or "UNKNOWN",  # app id used by the LLM credential
             "llm_purpose": purpose or "UNKNOWN",    # which flow made the call
         }
+        if duration_ms is not None:
+            item["duration_ms"] = int(duration_ms)  # LLM turnaround time in ms
 
         llm_usage_table.put_item(Item=item)
 
         logger.info("LLM usage logged", extra={
             "usage_id": item["usage_id"],
             "job_id": item["job_id"],
+            "llm_app_id": item["llm_app_id"],
             "model": item["model_name"],
             "total_tokens": item["total_tokens"],
+            "duration_ms": item.get("duration_ms"),
         })
         return True
 

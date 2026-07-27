@@ -77,6 +77,25 @@ class S3Helper:
             logger.error(f"Failed to upload to S3: {str(e)}")
             raise
 
+    def delete_file(self, bucket: str, key: str):
+        """
+        Delete an object from S3 (used to clean up temporary files).
+
+        Args:
+            bucket: S3 bucket name
+            key: S3 object key
+
+        Raises:
+            ClientError: If deletion fails
+        """
+        try:
+            self.client.delete_object(Bucket=bucket, Key=key)
+            logger.info(f"Deleted s3://{bucket}/{key}")
+
+        except ClientError as e:
+            logger.error(f"Failed to delete from S3: {str(e)}")
+            raise
+
 
 class DynamoDBHelper:
     """Helper for DynamoDB operations."""
