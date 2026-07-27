@@ -59,7 +59,7 @@ WORKDIR ${FUNCTION_DIR}
 COPY --from=build-image ${FUNCTION_DIR} ${FUNCTION_DIR}
 
 # Set Azure AD Tenant ID (constant across all environments)
-ENV AZURE_TENANT_ID="4c2c8480-d3f0-485b-b750-807ff693802f"
+ENV AZURE_TENANT_ID=""
 
 # Set allowed file types (both simple extensions and MIME types)
 ENV ALLOWED_FILE_TYPES="pdf,jpg,jpeg,png,txt,doc,docx,xls,xlsx,csv,application/pdf,image/jpeg,image/jpg,image/png,text/plain,application/txt,text/txt,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
