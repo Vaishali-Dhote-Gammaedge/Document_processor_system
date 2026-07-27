@@ -76,8 +76,7 @@ ENV AZURE_CLIENT_ID=""
 ENV AZURE_TENANT_ID=""
 
 ENV AZURE_CLIENT_SECRET=""
-ENV AZURE_BEARER_TOKEN_URL=https://login.microsoftonline.com/4c2c8480-d3f0-485b-b750-807ff693802f/oauth2/v2.0/token/
-
+ENV AZURE_BEARER_TOKEN_URL=""
 
 # Azure Text Analytics Configuration (Legacy - not used with Gateway)
 ENV AZURE_TEXT_ANALYTICS_ENDPOINT=https://lang-rpa-blueprism-weu-nonprod.cognitiveservices.azure.com/
