@@ -336,6 +336,43 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
     try:
         chunk_results = state.get("v2e_chunk_results", []) or []
         document_id = state.get("document_id", "")
+        meta_data = state.get("meta_data", False) or False
+
+        def _remap_page_number(page_value: Any, chunk_pages: list) -> Any:
+            """Map chunk-local page numbers (1..N) back to original document pages."""
+            text = str(page_value).strip()
+            if text in ("", "NA", "None", "null"):
+                return page_value
+            try:
+                page_idx = int(text)
+            except (ValueError, TypeError):
+                return page_value
+
+            if 1 <= page_idx <= len(chunk_pages):
+                return str(chunk_pages[page_idx - 1])
+            return page_value
+
+        def _remap_grid_pages(grid_item: dict, chunk_pages: list) -> None:
+            if not isinstance(grid_item, dict):
+                return
+
+            if "pageNumber" in grid_item:
+                grid_item["pageNumber"] = _remap_page_number(grid_item.get("pageNumber", ""), chunk_pages)
+
+            for row in grid_item.get("rowList", []) or []:
+                if not isinstance(row, dict):
+                    continue
+                if "pageNumber" in row:
+                    row["pageNumber"] = _remap_page_number(row.get("pageNumber", ""), chunk_pages)
+
+                for field_item in row.get("fieldValuesList", []) or []:
+                    if not isinstance(field_item, dict):
+                        continue
+                    for fv in field_item.get("fieldValues", []) or []:
+                        if not isinstance(fv, dict):
+                            continue
+                        if "pageNumber" in fv:
+                            fv["pageNumber"] = _remap_page_number(fv.get("pageNumber", ""), chunk_pages)
 
         field_name_to_key = {
             str(f.get("fieldName", "")).strip(): str(f.get("fieldKey", "")).strip()
@@ -353,27 +390,83 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
             data = chunk.get("data") or {}
             if not isinstance(data, dict):
                 continue
+            chunk_pages = chunk.get("pages", []) or []
+            if not isinstance(chunk_pages, list):
+                chunk_pages = []
 
             chunk_grids = data.get("gridValuesList", [])
             if not isinstance(chunk_grids, list):
                 chunk_grids = []
+            for grid_item in chunk_grids:
+                _remap_grid_pages(grid_item, chunk_pages)
 
             field_items = []
-            for field_name, value in data.items():
-                if field_name == "gridValuesList":
-                    continue
+            chunk_field_values_list = data.get("fieldValuesList", [])
+            if isinstance(chunk_field_values_list, list) and chunk_field_values_list:
+                # Metadata path can already return canonical fieldValuesList shape.
+                # Reuse it directly instead of treating the entire list as one field value.
+                for field_item in chunk_field_values_list:
+                    if not isinstance(field_item, dict):
+                        continue
 
-                canonical_fk = field_name_to_key.get(field_name, field_name)
+                    raw_fk = str(field_item.get("fieldKey", "")).strip()
+                    raw_fn = str(field_item.get("fieldName", raw_fk)).strip() or raw_fk
+                    if not raw_fk and not raw_fn:
+                        continue
 
-                field_items.append({
-                    "fieldKey": canonical_fk,
-                    "fieldName": field_name,
-                    "fieldValues": [{
-                        "retrievedValue": value,
-                        "confidenceScore": "",
-                        "sectionName": "",
-                    }],
-                })
+                    canonical_fk = field_name_to_key.get(raw_fn, raw_fk or raw_fn)
+
+                    raw_values = field_item.get("fieldValues", [])
+                    if isinstance(raw_values, dict):
+                        raw_values = [raw_values]
+                    if not isinstance(raw_values, list):
+                        raw_values = []
+
+                    normalized_values = []
+                    for value_item in raw_values:
+                        if not isinstance(value_item, dict):
+                            continue
+                        remapped_page_number = _remap_page_number(
+                            value_item.get("pageNumber", ""), chunk_pages
+                        )
+                        normalized_values.append({
+                            "retrievedValue": value_item.get("retrievedValue", "NA"),
+                            "confidenceScore": value_item.get("confidenceScore", ""),
+                            "pageNumber": remapped_page_number,
+                            "sectionName": value_item.get("sectionName", ""),
+                            "documentId": value_item.get("documentId", document_id),
+                        })
+
+                    if not normalized_values:
+                        normalized_values = [{
+                            "retrievedValue": "NA",
+                            "confidenceScore": "",
+                            "pageNumber": "",
+                            "sectionName": "",
+                            "documentId": document_id,
+                        }]
+
+                    field_items.append({
+                        "fieldKey": canonical_fk,
+                        "fieldName": raw_fn,
+                        "fieldValues": normalized_values,
+                    })
+            else:
+                for field_name, value in data.items():
+                    if field_name in ("gridValuesList", "fieldValuesList"):
+                        continue
+
+                    canonical_fk = field_name_to_key.get(field_name, field_name)
+
+                    field_items.append({
+                        "fieldKey": canonical_fk,
+                        "fieldName": field_name,
+                        "fieldValues": [{
+                            "retrievedValue": value,
+                            "confidenceScore": "",
+                            "sectionName": "",
+                        }],
+                    })
                 
             for field_item in field_items or []:
                 fk = field_item.get("fieldKey")
@@ -386,7 +479,6 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                         field_item.get("fieldValues", []) or []
                     )
             merged_grids.extend(chunk_grids)
-
         # Grid cleanup: keep the version with the most real values.
         def _grid_real_count(g: dict) -> int:
             return sum(
@@ -405,6 +497,32 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                 best_by_key[key] = grid_item
         merged_grids = list(best_by_key.values())
 
+        if meta_data:
+            for grid_item in merged_grids:
+                if not isinstance(grid_item, dict):
+                    continue
+                grid_item.setdefault("documentId", document_id)
+                grid_item.setdefault("pageNumber", "")
+                grid_item.setdefault("sectionName", "")
+                grid_item.setdefault("confidenceScore", "")
+                for row in grid_item.get("rowList", []) or []:
+                    if not isinstance(row, dict):
+                        continue
+                    row.setdefault("pageNumber", "")
+                    row.setdefault("sectionName", "")
+                    row.setdefault("confidenceScore", "")
+                    for field_item in row.get("fieldValuesList", []) or []:
+                        if not isinstance(field_item, dict):
+                            continue
+                        for fv in field_item.get("fieldValues", []) or []:
+                            if not isinstance(fv, dict):
+                                continue
+                            fv.setdefault("retrievedValue", "NA")
+                            fv.setdefault("confidenceScore", "")
+                            fv.setdefault("pageNumber", "")
+                            fv.setdefault("sectionName", "")
+                            fv.setdefault("documentId", document_id)
+
         # 2) Clean each field's values + stamp documentId
         def _is_real(v):
             return str(v.get("retrievedValue", "")).strip() not in ("", "NA", "None", "null")
@@ -421,16 +539,30 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                     seen_rv.add(rv)
                     deduped.append(v)
             chosen_values = deduped
-            joined_parts = [
-                str(v.get("retrievedValue", "")).strip()
-                for v in chosen_values
-                if str(v.get("retrievedValue", "")).strip() not in ("", "NA", "None", "null")
-            ]
-            joined_value = ", ".join(joined_parts) if joined_parts else "NA"
-            chosen = [{"retrievedValue": joined_value, "confidenceScore": "", "sectionName": ""}]
+            if meta_data:
+                chosen = chosen_values if chosen_values else [{
+                    "retrievedValue": "NA",
+                    "confidenceScore": "",
+                    "pageNumber": "",
+                    "sectionName": "",
+                    "documentId": document_id,
+                }]
+                for fv in chosen:
+                    fv.setdefault("confidenceScore", "")
+                    fv.setdefault("pageNumber", "")
+                    fv.setdefault("sectionName", "")
+                    fv.setdefault("documentId", document_id)
+            else:
+                joined_parts = [
+                    str(v.get("retrievedValue", "")).strip()
+                    for v in chosen_values
+                    if str(v.get("retrievedValue", "")).strip() not in ("", "NA", "None", "null")
+                ]
+                joined_value = ", ".join(joined_parts) if joined_parts else "NA"
+                chosen = [{"retrievedValue": joined_value, "confidenceScore": "", "sectionName": ""}]
+                for fv in chosen:
+                    fv["documentId"] = document_id
 
-            for fv in chosen:
-                fv["documentId"] = document_id
             field_item["fieldValues"] = chosen
             final_fields.append(field_item)
 
