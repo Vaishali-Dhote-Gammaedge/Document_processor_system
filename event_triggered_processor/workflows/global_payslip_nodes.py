@@ -14,6 +14,7 @@ import json
 import time
 import os, re
 import io
+import concurrent.futures
 import pandas as pd
 from typing import Dict, Any, List, Optional, Tuple
 import traceback
@@ -22,15 +23,14 @@ from services.gateway_redaction_service import GatewayRedactionService
 from services.llm_service import *
 from services.config import AzureConfig
 from utils import S3Helper, DynamoDBHelper
+from models.redaction_models import RedactionResult
 from services.per_page_extractor import unredact_data, format_payslip_response
-from services.excel_exporter import extract_data
+from services.excel_exporter import extract_data, extract_data_by_grid
 from langchain_core.output_parsers import  PydanticOutputParser
 from pydantic import create_model
 import pdfplumber
-import fitz  # PyMuPDF
 from aws_lambda_powertools import Logger
-from services.image_processing import extract_data_with_llm_async, extract_data_with_llm_async_list, draw_table_lines_on_page, extract_data_with_llm_async_bedrock, extract_data_with_llm_async_list_bedrock
-from prompts.system_prompts import Payslip_System_Prompt, Default_System_Prompt, Doc_Seperator_System_Prompt
+from services.image_processing import extract_data_with_llm_async, extract_data_with_llm_async_list, draw_table_lines_on_page, extract_data_with_llm_async_bedrock, extract_data_with_llm_async_list_bedrock, BEDROCK_REQUEST_CONCURRENCY, BEDROCK_TIMEOUT_SECONDS
 # from pdf2docx import Converter
 # from docx import Document
 # from docx2pdf import convert
@@ -44,6 +44,102 @@ PROMPTS_TABLE_NAME = os.environ['PROMPTS_TABLE_NAME']
 
 # Initialize DynamoDB helper
 dynamodb_helper = DynamoDBHelper(region_name=AWS_REGION)
+
+TEXT_REDACTION_BATCH_SIZE = int(os.environ.get("PAYSLIP_TEXT_REDACTION_BATCH_SIZE", "25"))
+MAX_PARALLEL_PAGES = int(os.environ.get('MAX_PARALLEL_PAGES', '0'))  # 0 = auto
+AZURE_OPENAI_CONCURRENCY = int(os.environ.get('AZURE_OPENAI_CONCURRENCY', '30'))
+_THREAD_POOL_WORKERS = int(os.environ.get('THREAD_POOL_WORKERS', '50'))
+EXTRACT_TASK_TIMEOUT_SECONDS = int(os.environ.get('EXTRACT_TASK_TIMEOUT_SECONDS', '90'))
+_thread_pool = concurrent.futures.ThreadPoolExecutor(
+    max_workers=_THREAD_POOL_WORKERS,
+    thread_name_prefix="page-worker",
+)
+
+
+def _get_thread_pool(min_workers: int = 0) -> concurrent.futures.ThreadPoolExecutor:
+    global _thread_pool
+    needed = max(_THREAD_POOL_WORKERS, min_workers)
+    if _thread_pool._shutdown or _thread_pool._max_workers < needed:
+        _thread_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=needed, thread_name_prefix="page-worker"
+        )
+    return _thread_pool
+
+
+def _replace_space_between_numbers(text: str) -> str:
+    """Replace spaces between consecutive digits before redaction."""
+    return re.sub(r'(?<=\d) (?=\d)', '   •   ', text)
+
+
+def _load_masked_page_bytes(page_info: Dict[str, Any], s3_helper: S3Helper, bucket_name: str) -> bytes:
+    """Load a masked page image from inline bytes or S3."""
+    if page_info.get("data"):
+        return page_info["data"]
+    s3_key = page_info.get("s3_key")
+    if not s3_key:
+        raise ValueError(f"Masked page {page_info.get('page')} is missing both data and s3_key")
+    return s3_helper.download_file(bucket_name, s3_key)
+
+
+def _collect_pii_positions(doc, tokens) -> Tuple[List[Tuple[int, Tuple, str, str]], Dict[str, int]]:
+    """Scan the PDF once and collect exact/partial matches only for token values."""
+    exact_lookup: Dict[str, List[Any]] = {}
+    partial_candidates: List[Any] = []
+    for token in tokens:
+        original_value = token.original_value.strip()
+        if not original_value:
+            continue
+        exact_lookup.setdefault(original_value, []).append(token)
+        partial_candidates.append(token)
+
+    token_matches: Dict[str, Dict[str, List[Tuple[int, Tuple, str, str]]]] = {
+        token.token_id: {"exact": [], "partial": []}
+        for token in partial_candidates
+    }
+
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        text_dict = page.get_text("dict")
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    span_text = span.get("text", "").strip()
+                    bbox = span.get("bbox")
+                    if not span_text or not bbox:
+                        continue
+
+                    for token in exact_lookup.get(span_text, []):
+                        token_matches[token.token_id]["exact"].append(
+                            (page_num, bbox, token.token_id, token.original_value)
+                        )
+
+                    for token in partial_candidates:
+                        original_value = token.original_value.strip()
+                        if not original_value or original_value == span_text:
+                            continue
+                        if original_value in span_text or span_text in original_value:
+                            token_matches[token.token_id]["partial"].append(
+                                (page_num, bbox, token.token_id, token.original_value)
+                            )
+
+    pii_positions_with_tokens: List[Tuple[int, Tuple, str, str]] = []
+    token_mapping_stats = {"exact_match": 0, "partial_match": 0, "no_match": 0}
+
+    for token in partial_candidates:
+        matches = token_matches[token.token_id]
+        found_positions = matches["exact"] or matches["partial"]
+        if matches["exact"]:
+            token_mapping_stats["exact_match"] += 1
+        elif matches["partial"]:
+            token_mapping_stats["partial_match"] += 1
+        else:
+            token_mapping_stats["no_match"] += 1
+            continue
+        pii_positions_with_tokens.extend(found_positions)
+
+    return pii_positions_with_tokens, token_mapping_stats
 
 
 # ---------------------------------------------------------------------------
@@ -232,6 +328,7 @@ def segment_pdf_by_employee(
     employee ID (fill-forward).  Returns a list of dicts:
         {employee_id, start_page (1-indexed), end_page (1-indexed), page_count}
     """
+    import fitz  # lazy: avoid top-level segfault
     if pdf_bytes is not None:
         doc = fitz.open(stream=io.BytesIO(pdf_bytes), filetype="pdf")
     elif pdf_path is not None:
@@ -328,6 +425,7 @@ def _replace_numeric_commas_in_doc(doc) -> int:
 
     Returns the total number of replacements made.
     """
+    import fitz  # lazy: avoid top-level segfault
     total = 0
     for page in doc:
         comma_targets = []  # [(fitz.Rect, font_name, font_size), ...]
@@ -406,6 +504,64 @@ def _restore_numeric_commas(data):
     return data
 
 
+from botocore.exceptions import ClientError
+
+
+def _sanitize_sheet_name(name: str) -> str:
+    name = name[:31]
+    return re.sub(r'[\\/*?:\[\]]', '_', name)
+
+
+async def generate_excel_for_merged_chunks(
+    final_response: list,
+    job_id: str,
+    s3_bucket: str,
+    pdf_filename: str,
+    version: str = "3",
+    is_gv_job: bool = False,
+) -> str:
+    """
+    Generate Excel from the complete merged final_response and upload to S3.
+    Called once after all chunk results are merged. Never called inside a chunk worker.
+    """
+    _start = time.time()
+    logger.info(
+        "[generate_excel_for_merged_chunks] Generating Excel from merged response",
+        extra={"job_id": job_id, "pages": len(final_response), "version": version},
+    )
+    s3_helper = S3Helper(region_name=AWS_REGION)
+    key = f"outputs/{job_id}/final_output.xlsx"
+    is_gv = (version == "7") or is_gv_job
+
+    if is_gv:
+        grid_dfs = extract_data_by_grid(final_response)
+        output_buffer = io.BytesIO()
+        with pd.ExcelWriter(output_buffer, engine="xlsxwriter") as writer:
+            for sname, df in grid_dfs.items():
+                df.to_excel(writer, index=False, sheet_name=_sanitize_sheet_name(sname))
+    else:
+        dfs = extract_data(final_response)
+        combined_df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+        output_buffer = io.BytesIO()
+        with pd.ExcelWriter(output_buffer, engine="xlsxwriter") as writer:
+            combined_df.to_excel(writer, index=False, sheet_name=_sanitize_sheet_name(pdf_filename))
+
+    output_buffer.seek(0)
+    s3_helper.upload_file(
+        bucket=s3_bucket,
+        key=key,
+        data=output_buffer.read(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    _elapsed = (time.time() - _start) * 1000
+    logger.info(
+        f"[MERGE_EXCEL_COMPLETE] Post-merge Excel: {_elapsed:.0f} ms | {len(final_response)} pages | {key}",
+        extra={"event": "merge_excel_complete", "job_id": job_id,
+               "elapsed_ms": round(_elapsed), "pages": len(final_response)},
+    )
+    return key
+
+
 # async def export_to_excel_node_global(state: Dict[str, Any]) -> Dict[str, Any]:
 #     """
 #     Node 5: Format extracted data and export to Excel.
@@ -452,97 +608,155 @@ def _restore_numeric_commas(data):
     #         "status": "error"
     #     }
 
-from botocore.exceptions import ClientError
-
 async def export_to_excel_node_global(state: dict) -> dict:
     """
     Node: Export extracted dataframes to Excel and upload to S3.
-    Appends new document data as new rows in the same sheet in S3.
-    Uses xlsxwriter for writing.
+
+    GV flow (version==7):  one sheet per grid, append across documents.
+    Regular payslip:       all grids combined into one sheet.
+    Chunked regular:       SKIPPED — Excel generated post-merge by generate_excel_for_merged_chunks.
     """
     start_time = time.time()
     logger.info("[export_to_excel_node] Starting formatting and export to Excel")
-    try:
-        final_response = state["final_response"]
-        dfs = extract_data(final_response)
-        combined_df = pd.concat(dfs, ignore_index=True)
 
-        s3_helper = S3Helper(region_name=AWS_REGION)
-        bucket_name = state["s3_bucket"]
-        key = f"outputs/{state['job_id']}/final_output.xlsx"
-        logger.info("[export_to_excel_node] S3 Download Parameters", extra={
-        "bucket_name": bucket_name,
-        "key": key,
-        "job_id": state['job_id'],
-        "s3_url": f"s3://{bucket_name}/{key}"
-            })
-        sheet_name = state['pdf_filename'].replace('.pdf', '')
-        sheet_name = sheet_name[:31]  # Excel sheet name max length is 31 chars
-        sheet_name = re.sub(r'[\\/*?:[\]]', '_', sheet_name)  # Replace invalid chars
-        # Try to download the existing Excel file from S3
-        try:
-            existing_file_bytes = s3_helper.download_file(bucket=bucket_name, key=key)
-            existing_buffer = io.BytesIO(existing_file_bytes)
-            existing_df = pd.read_excel(existing_buffer, sheet_name=sheet_name, engine="openpyxl")
-            updated_df = pd.concat([existing_df, combined_df], ignore_index=True)
-            logger.info("[export_to_excel_node] Appended new data to existing Excel file")
-        except ClientError as e:
-            if e.response['Error']['Code'] == 'NoSuchKey':
-                updated_df = combined_df
-                logger.info("[export_to_excel_node] No existing Excel file found, creating new one")
-            else:
-                raise
-
-        # Write updated DataFrame to Excel in memory using xlsxwriter
-        output_buffer = io.BytesIO()
-        with pd.ExcelWriter(output_buffer, engine='xlsxwriter') as writer:
-            updated_df.to_excel(writer, index=False, sheet_name=sheet_name)
-        output_buffer.seek(0)
-        excel_bytes = output_buffer.read()
-
-        # Upload to S3 (overwrite or create)
-        s3_helper.upload_file(
-            bucket=bucket_name,
-            key=key,
-            data=excel_bytes,
-            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    # Only generate Excel when the caller explicitly requested it via outputFormat.
+    output_format = (state.get("outputFormat") or "").lower()
+    if output_format != "excel":
+        logger.info(
+            "[export_to_excel_node] Skipping Excel export — outputFormat is '%s', not 'excel'",
+            output_format
         )
-
-        elapsed_ms = (time.time() - start_time) * 1000
-        logger.info(f"[export_to_excel_node] Exported and uploaded Excel in {elapsed_ms:.2f}ms")
-
         return {
-            "excel_s3_key": key,
             "status": "success",
             "node_timings": {
                 **(state.get("node_timings") or {}),
-                "export_to_excel": elapsed_ms
+                "export_to_excel": 0
             }
         }
+
+    try:
+        final_response = state["final_response"]
+        s3_helper = S3Helper(region_name=AWS_REGION)
+        bucket_name = state["s3_bucket"]
+        key = f"outputs/{state['job_id']}/final_output.xlsx"
+        is_gv = (state.get("version", "") == "7") or bool(state.get("is_gv_job"))
+
+        _ORDERED_NODES = [
+            "prepare_payslip", "redact_text_payslip", "mask_text_payslip",
+            "mask_images_payslip", "extract_per_page_payslip", "format_payslip_output", "export_to_excel",
+        ]
+
+        # Chunked regular payslip: skip — only partial data in this chunk worker
+        if state.get("chunk_mode") and not is_gv:
+            _timings = state.get("node_timings") or {}
+            _chunk_total = sum(_timings.get(n, 0) for n in _ORDERED_NODES[:-1])
+            _lines = []
+            for _n in _ORDERED_NODES[:-1]:
+                _ms = _timings.get(_n)
+                if _ms is not None:
+                    _lines.append(f"  {_n:<35} {_ms:>9.0f} ms  ({_ms/1000:>6.2f} s)")
+            _lines.append(f"  {'export_to_excel':<35} {'DEFERRED (post-merge)':>15}")
+            _lines.append(f"  {'CHUNK TOTAL':<35} {_chunk_total:>9.0f} ms  ({_chunk_total/1000:>6.2f} s)")
+            logger.info(
+                "[CHUNK_PIPELINE_COMPLETE] Global Payslip Flow (chunk worker)\n" + "\n".join(_lines),
+                extra={"event": "chunk_pipeline_complete", "job_id": state.get("job_id", ""),
+                       "chunk_info": state.get("chunk_info"),
+                       **{f"timing_{k}_ms": round(v) for k, v in _timings.items()},
+                       "timing_chunk_total_ms": round(_chunk_total)},
+            )
+            return {"excel_s3_key": None, "status": "success",
+                    "node_timings": {**_timings, "export_to_excel": 0}}
+
+        if is_gv:
+            grid_dfs = extract_data_by_grid(final_response)
+            existing_sheets = {}
+            try:
+                existing_file_bytes = s3_helper.download_file(bucket=bucket_name, key=key)
+                xl = pd.ExcelFile(io.BytesIO(existing_file_bytes), engine="openpyxl")
+                for sheet in xl.sheet_names:
+                    existing_sheets[sheet] = xl.parse(sheet)
+            except ClientError as e:
+                if e.response['Error']['Code'] != 'NoSuchKey':
+                    raise
+            for grid_key, new_df in grid_dfs.items():
+                sname = _sanitize_sheet_name(grid_key)
+                if sname in existing_sheets:
+                    existing_sheets[sname] = pd.concat([existing_sheets[sname], new_df], ignore_index=True)
+                else:
+                    existing_sheets[sname] = new_df
+            output_buffer = io.BytesIO()
+            with pd.ExcelWriter(output_buffer, engine='xlsxwriter') as writer:
+                for sname, df in existing_sheets.items():
+                    df.to_excel(writer, index=False, sheet_name=sname)
+        else:
+            dfs = extract_data(final_response)
+            combined_df = pd.concat(dfs, ignore_index=True) if dfs else pd.DataFrame()
+            output_buffer = io.BytesIO()
+            with pd.ExcelWriter(output_buffer, engine='xlsxwriter') as writer:
+                combined_df.to_excel(writer, index=False, sheet_name=_sanitize_sheet_name(state.get("pdf_filename", "Sheet1")))
+
+        output_buffer.seek(0)
+        s3_helper.upload_file(bucket=bucket_name, key=key, data=output_buffer.read(),
+                              content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        elapsed_ms = (time.time() - start_time) * 1000
+        all_timings = {**(state.get("node_timings") or {}), "export_to_excel": elapsed_ms}
+        total_time = sum(all_timings.get(n, 0) for n in _ORDERED_NODES)
+        summary_lines = []
+        for _node in _ORDERED_NODES:
+            _ms = all_timings.get(_node)
+            if _ms is not None:
+                summary_lines.append(f"  {_node:<35} {_ms:>9.0f} ms  ({_ms/1000:>6.2f} s)")
+        summary_lines.append(f"  {'TOTAL':<35} {total_time:>9.0f} ms  ({total_time/1000:>6.2f} s)")
+        logger.info(
+            "[PIPELINE_COMPLETE] Global Payslip Flow\n" + "\n".join(summary_lines),
+            extra={"event": "pipeline_complete", "job_id": state.get("job_id", ""),
+                   "pdf_filename": state.get("pdf_filename", ""),
+                   "page_count": len(final_response or []),
+                   **{f"timing_{k}_ms": round(v) for k, v in all_timings.items()},
+                   "timing_total_ms": round(total_time)},
+        )
+        return {"excel_s3_key": key, "status": "success", "node_timings": all_timings}
 
     except Exception as e:
         traceback.print_exc()
         logger.error(f"[export_to_excel_node] Error: {str(e)}", exc_info=True)
-        return {
-            "error": f"Export to Excel failed: {str(e)}",
-            "status": "error"
-        }
+        return {"error": f"Export to Excel failed: {str(e)}", "status": "error"}
 
-async def process_employee(filename,employee_name, start_page, end_page, image_data_list, prompt, job_id=None, purpose=None):
-    # Collect image paths for the employee's page range
-    image_paths = []
-    for page_num in range(start_page, end_page + 1):
-        image_paths.append(image_data_list[page_num - 1]['data'])  # page_num is 1-based index
-    # Call LLM with these images only dont send all
+async def process_employee(filename, employee_name, start_page, end_page, image_data_list, prompt, document_id):
+    # Fix #4: fetch images from S3 in parallel via to_thread so we don't block
+    # the asyncio event loop. Synchronous S3 reads inside an async function were
+    # serializing the whole pipeline and dropping effective concurrency.
+    bucket_name = None
+    s3_helper = None
+    if image_data_list:
+        bucket_name = image_data_list[0].get("bucket")
+        if bucket_name:
+            s3_helper = S3Helper(region_name=AWS_REGION)
+    fetch_tasks = [
+        asyncio.to_thread(
+            _load_masked_page_bytes,
+            image_data_list[page_num - 1],
+            s3_helper,
+            bucket_name,
+        )
+        for page_num in range(start_page, end_page + 1)
+    ]
+    image_paths = await asyncio.gather(*fetch_tasks)
+    # Call LLM with these images only dont send all 
     logger.info("here is the prompt being sent to llm", extra={"prompt": prompt})
-    llm_result = await extract_data_with_llm_async_list_bedrock(
-        image_paths,
-        prompt=prompt,
-        type_hint="image",
-        logger=logger,
-        job_id=job_id,
-        purpose=purpose,
-    )
+    try:
+        llm_result = await asyncio.wait_for(
+            extract_data_with_llm_async_list_bedrock(image_paths, prompt=prompt, type_hint="image", logger=logger),
+            timeout=EXTRACT_TASK_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logger.error(f"[process_employee] Bedrock call timed out after {EXTRACT_TASK_TIMEOUT_SECONDS}s for {employee_name} pages {start_page}-{end_page}")
+        return {
+            "file": filename, "page": start_page, "document_id": document_id,
+            "llm_result": {"error": f"Bedrock timeout after {EXTRACT_TASK_TIMEOUT_SECONDS}s"},
+            "llm_processing_successful": False,
+        }
     # result = await call_llm(employee_name, image_paths)
                     # Parse result
     parsed_result = {}
@@ -578,6 +792,7 @@ async def process_employee(filename,employee_name, start_page, end_page, image_d
     chunk = {
         "file": filename,
         "page": start_page,
+        "document_id": document_id,
         "llm_result": parsed_result,
         "llm_processing_successful": bool(llm_result)
     }
@@ -588,565 +803,430 @@ async def process_employee(filename,employee_name, start_page, end_page, image_d
 
 async def prepare_payslip_node_global(state: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Node 1: Prepare payslip for processing (in-memory).
-    Downloads PDF from S3 as bytes, prepares field list.
+    Node 1: Prepare payslip for processing.
+    Downloads PDF from S3. In chunk mode reads chunk_info and sets chunk_mode in state.
     """
     start_time = time.time()
     bu = state.get("bu", "unknown")
     version = state.get("version", "unknown")
     logger.info(f"[prepare_payslip_node] Starting for BU: {bu}, Version: {version}")
-    
+
+    chunk_info = state.get("chunk_info")
+    chunk_mode = chunk_info is not None
+    if chunk_mode:
+        logger.info(
+            f"[prepare_payslip_node] CHUNK MODE pages "
+            f"{chunk_info.get('page_start')}-{chunk_info.get('page_end')}",
+            extra={"chunk_id": chunk_info.get("chunk_id"),
+                   "page_start": chunk_info.get("page_start"),
+                   "page_end": chunk_info.get("page_end")},
+        )
+
     try:
-        logger.info("state:%s", state)
-        # Download file from S3 as bytes
         s3_helper = S3Helper(region_name=AWS_REGION)
         file_bytes = s3_helper.download_file(state["s3_bucket"], state["s3_key"])
-        
         filename = state["s3_key"].split('/')[-1]
         logger.info(f"Downloaded {len(file_bytes)} bytes for {filename}")
-        
-        # Prepare fields_needed (extract just field names from field_list)
+
         field_objects = [FieldDefinition(**field_dict) for field_dict in state["field_list"]]
         fields_needed = [field.fieldKey for field in field_objects]
-        
-        # Use gridlist from state (already populated in app.py from request.gridList)
         gridlist = state.get("gridlist", [])
-        
+
+        if not fields_needed and gridlist:
+            for grid in gridlist:
+                for field in grid.get('fieldList', []):
+                    fk = field.get('fieldKey')
+                    if fk and fk not in fields_needed:
+                        fields_needed.append(fk)
+
         elapsed_ms = (time.time() - start_time) * 1000
         logger.info(f"[prepare_payslip_node] Prepared payslip in {elapsed_ms:.2f}ms")
-        
         result = {
             "pdf_bytes": file_bytes,
             "pdf_filename": filename,
             "fields_needed": fields_needed,
             "gridlist": gridlist,
             "status": "processing",
-            "node_timings": {
-                **(state.get("node_timings") or {}),
-                "prepare_payslip": elapsed_ms
-            }
+            "chunk_mode": chunk_mode,
+            "chunk_info": chunk_info,
+            "node_timings": {**(state.get("node_timings") or {}), "prepare_payslip": elapsed_ms},
         }
-        
-        # Log state after node execution
         logger.info("[prepare_payslip_node] NODE COMPLETE", extra={
-            "node": "prepare_payslip",
-            "status": result["status"],
-            "pdf_filename": result["pdf_filename"],
-            "pdf_size_bytes": len(file_bytes),
-            "fields_count": len(fields_needed),
-            "fields_needed": fields_needed,
-            "gridlist_count": len(gridlist),
-            "elapsed_ms": elapsed_ms,
-            "node_timings": result["node_timings"]
+            "node": "prepare_payslip", "pdf_filename": filename,
+            "pdf_size_bytes": len(file_bytes), "chunk_mode": chunk_mode, "elapsed_ms": elapsed_ms,
         })
-        
         state["pdf_bytes"] = file_bytes
         state["fields_needed"] = fields_needed
         state["gridlist"] = gridlist
         state["pdf_filename"] = filename
-
-        logger.info("prepare payslip node results", extra = {"state" : state, "result":  result})
+        state["chunk_mode"] = chunk_mode
+        state["chunk_info"] = chunk_info
         return result
-    
+
     except Exception as e:
         logger.error(f"[prepare_payslip_node] Error: {str(e)}")
-        return {
-            "error": f"Payslip preparation failed: {str(e)}",
-            "status": "error"
-        }
+        return {"error": f"Payslip preparation failed: {str(e)}", "status": "error"}
 
 
 async def redact_text_payslip_node_global(state: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Node 2: Extract text from PDF and redact PII with Azure Gateway.
-    Stores both redacted text and PII token positions for image masking.
+    Node 2: Extract text from PDF and redact PII.
+    In chunk mode processes only the chunk page range.
+    Uses pdfplumber + single parallel Gateway call.
     """
     start_time = time.time()
     logger.info("[redact_text_payslip_node] Starting text extraction and PII redaction")
-    #extract first page text
     pdf_bytes = state["pdf_bytes"]
-    try:
-        markdown_output = ""
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            first_page = pdf.pages[0]
-            # Extract text
-            text = first_page.extract_text()
-            if text:
-                markdown_output += f"## Extracted Text\n\n{text}\n\n"
-        logger.info("markdown text from 1st page of pdf", extra={"markdown_output": markdown_output})
-        
-    except Exception as e:
-        logger.error(f"[redact_text_payslip_node] ERROR: {str(e)}", exc_info=True)
-        return {
-            "error": f"Text extraction for 1st page failed: {str(e)}",
-            "status": "error"
-        }        
-    try:
-        # Extract markdown text from all pages
-        full_text = []
-        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-            for page_num, page in enumerate(pdf.pages):
-                page_text = page.extract_text()
-                if page_text:
-                    full_text.append(page_text + "\n")
-                logger.info(f"Extracted text from page {page_num + 1}, length: {len(page_text) if page_text else 0} chars", extra={"markdown_text": page_text})
-            logger.info(f"Total extracted text length from all pages: {len(full_text)} chars")
 
+    chunk_mode = state.get("chunk_mode", False)
+    chunk_info = state.get("chunk_info")
+    page_start = 1
+    page_end = None
+    if chunk_mode and chunk_info:
+        page_start = chunk_info.get("page_start", 1)
+        page_end = chunk_info.get("page_end")
+        logger.info(f"[redact_text_payslip_node] CHUNK MODE pages {page_start}-{page_end}")
 
-        import fitz
-        
-        
+    try:
         pdf_filename = state.get("pdf_filename", "unknown.pdf")
-        
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        page_count = len(doc)
-        
-        # Extract full text with positions
-        # full_text = ""
-        text_positions = {}  # {text: [(page_num, bbox), ...]}
-        total_text_blocks = 0
-        
-        for page_num in range(page_count):
-            page = doc[page_num]
-            text_dict = page.get_text("dict")
-            page_text_length = 0
-            page_blocks = 0
-            
-            # Collect text and positions
-            for block in text_dict["blocks"]:
-                if block.get("type") == 0:  # Text block
-                    page_blocks += 1
-                    for line in block.get("lines", []):
-                        for span in line.get("spans", []):
-                            text = span.get("text", "").strip()
-                            bbox = span.get("bbox")  # (x0, y0, x1, y1)
-                            
-                            if text and bbox:
-                                if text not in text_positions:
-                                    text_positions[text] = []
-                                text_positions[text].append((page_num, bbox))
-                                # full_text += text + " "
-                                page_text_length += len(text)
-            
-            total_text_blocks += page_blocks
-            logger.info(f"  Page {page_num + 1}: {page_blocks} blocks, {page_text_length} chars")
-        
-        doc.close()
-        
-        # Redact PII with Azure Gateway
-        logger.info("Starting PII redaction with Azure Gateway...")
-        
+        markdown_output = ""
+        page_texts = []
+        non_empty = 0
+
+        # Fix #5: Parallel pdfplumber.extract_text across page batches.
+        # Sequential extraction on 650 pages takes 100-180s on a single core.
+        # Splitting into N worker batches (each opening its own pdfplumber doc)
+        # cuts this to 15-40s on Lambda's ~5 vCPUs.
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            total_pages = len(pdf.pages)
+        start_idx = page_start - 1
+        end_idx = page_end if page_end else total_pages
+        n_pages = end_idx - start_idx
+
+        def _extract_page_range(_pdf_bytes, _s, _e):
+            out = []
+            with pdfplumber.open(io.BytesIO(_pdf_bytes)) as _pdf:
+                for _i in range(_s, _e):
+                    out.append((_i, _pdf.pages[_i].extract_text() or ""))
+            return out
+
+        if n_pages > 0:
+            _n_workers = min(max(1, (os.cpu_count() or 1) * 2), max(1, n_pages))
+            _batch = max(1, (n_pages + _n_workers - 1) // _n_workers)
+            _loop = asyncio.get_running_loop()
+            _pool = _get_thread_pool(min_workers=_n_workers)
+            _tasks = []
+            _b = start_idx
+            while _b < end_idx:
+                _e2 = min(_b + _batch, end_idx)
+                _tasks.append(_loop.run_in_executor(_pool, _extract_page_range, pdf_bytes, _b, _e2))
+                _b = _e2
+            _batch_results = await asyncio.gather(*_tasks)
+            _flat = sorted([item for sub in _batch_results for item in sub], key=lambda x: x[0])
+            for _pn, _ptxt in _flat:
+                if _pn == start_idx and _ptxt:
+                    markdown_output = f"## Extracted Text\n\n{_ptxt}\n\n"
+                if _ptxt:
+                    non_empty += 1
+                page_texts.append(_ptxt)
+
+        page_count = len(page_texts)
+        logger.info(f"Extracted text from {page_count} pages ({non_empty} non-empty)")
+
         try:
             config = AzureConfig.from_env()
-            logger.info("Loaded Azure config from environment")
         except (ValueError, KeyError):
-            logger.info("Loading Azure config from Secrets Manager")
             config = AzureConfig.from_secrets_manager(SECRETS_NAME, AWS_REGION)
-        
+
         gateway_service = GatewayRedactionService(config=config)
-        # Replace spaces between two consecutive numbers with a bullet (•)
-        def replace_space_between_numbers(text):
-            # This regex finds a digit, a space, then another digit
-            return re.sub(r'(?<=\d) (?=\d)', '   •   ', text)
-        temp_text = []
-        for page_text in full_text:
-            temp_text.append(replace_space_between_numbers(page_text))
 
-        redaction_result = await gateway_service.redact_async_page_level(text=temp_text, language=state["language_code"], min_confidence=0.6)
-        markdown_output_redacted = await gateway_service.redact_async(text=markdown_output, language=state["language_code"])
-        markdown_output = markdown_output_redacted.redacted_text
-        logger.info("Completed PII redaction with Azure Gateway", extra={"redaction_result": redaction_result})
-        logger.info("Redacted markdown text from 1st page of pdf", extra={"redacted_markdown_output": markdown_output})
-        logger.info("PII redaction complete:")
-        logger.info(f"  PII entities found: {len(redaction_result.tokens)}")
-        
-        # Log each PII token found
-        for idx, token in enumerate(redaction_result.tokens, 1):
-            logger.info(f"  PII {idx}: '{token.original_value}' → '{token.token_id}' (category: {token.category.value}, confidence: {token.confidence_score:.2f})")
-        
-        entity_map = {token.original_value: token.token_id for token in redaction_result.tokens}
-
-        # Map redaction tokens to PDF positions
-        logger.info("Mapping PII tokens to PDF positions...")
-        pii_positions_with_tokens = []  # [(page_num, bbox, token_id, original_value), ...]
-        token_mapping_stats = {"exact_match": 0, "partial_match": 0, "no_match": 0}
-        
-        for token in redaction_result.tokens:
-            original_value = token.original_value.strip()
-            found_positions = []
-            
-            # Try exact matching first
-            if original_value in text_positions:
-                found_positions = text_positions[original_value]
-                token_mapping_stats["exact_match"] += 1
-                logger.info(f"  Exact match for '{original_value}': {len(found_positions)} positions")
-            else:
-                # Try partial matching for multi-word PII
-                for text, positions in text_positions.items():
-                    if original_value in text or text in original_value:
-                        found_positions.extend(positions)
-                        token_mapping_stats["partial_match"] += 1
-                        logger.info(f"  Partial match for '{original_value}' in '{text}': {len(positions)} positions")
-                        break
-            
-            if found_positions:
-                # Store with token information
-                for page_num, bbox in found_positions:
-                    pii_positions_with_tokens.append((page_num, bbox, token.token_id, token.original_value))
-                # Log page numbers where this PII appears
-                pages_found = set(page_num + 1 for page_num, bbox in found_positions)
-                logger.info(f"    Found on pages: {sorted(pages_found)}")
-            else:
-                token_mapping_stats["no_match"] += 1
-                logger.warning(f"  No position found for PII: '{original_value}'")
-        
-        logger.info(f"PII position mapping summary:")
-        logger.info(f"  Exact matches: {token_mapping_stats['exact_match']}")
-        logger.info(f"  Partial matches: {token_mapping_stats['partial_match']}")
-        logger.info(f"  No matches: {token_mapping_stats['no_match']}")
-        logger.info(f"  Total positions to mask: {len(pii_positions_with_tokens)}")
-        
-        # Group positions by page
-        positions_by_page = {}
-        for page_num, bbox, token_id, original_value in pii_positions_with_tokens:
-            if page_num not in positions_by_page:
-                positions_by_page[page_num] = []
-            positions_by_page[page_num].append((bbox, token_id, original_value))
-        
-        for page_num in sorted(positions_by_page.keys()):
-            logger.info(f"  Page {page_num + 1}: {len(positions_by_page[page_num])} PII regions to mask")
-        
-        elapsed_ms = (time.time() - start_time) * 1000
-        
-
-        # Log per page text and redaction info in S3 word document
-        try:
-            from docx import Document
-            doc = Document()
-            doc.add_heading(f"Payslip Text Extraction & Redaction Report: {pdf_filename}", level=1)
-            doc.add_paragraph(f"Total pages: {page_count}")
-            doc.add_paragraph(f"Total PII tokens found: {len(redaction_result.tokens)}")
-            doc.add_paragraph(f"Total PII positions mapped: {len(pii_positions_with_tokens)}")
-            doc.add_paragraph("")
-
-            # Add extracted text per page
-            doc.add_heading("Extracted Text Per Page", level=2)
-            with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
-                for page_num, page in enumerate(pdf.pages):
-                    page_text = page.extract_text()
-                    doc.add_heading(f"Page {page_num + 1}", level=3)
-                    doc.add_paragraph(page_text if page_text else "[No text found]")
-
-            # Add PII redaction info
-            doc.add_heading("PII Redaction Info", level=2)
-            for idx, token in enumerate(redaction_result.tokens, 1):
-                doc.add_paragraph(
-                    f"{idx}. '{token.original_value}' → '{token.token_id}' "
-                    f"(category: {token.category.value}, confidence: {token.confidence_score:.2f})"
+        # ── Gently cap gateway concurrency in chunk mode ──
+        # Full hard-divide (concurrency // N) was too aggressive and doubled
+        # latency for each chunk worker. Instead subtract 2 slots per extra
+        # chunk worker (e.g. 2 chunks → concurrency-2, 3 chunks → concurrency-4)
+        # so combined cluster load stays roughly at single-Lambda baseline while
+        # keeping each worker fast. Retry logic handles any residual 429s.
+        if chunk_mode and chunk_info:
+            _total_chunks = max(1, int(chunk_info.get("total_chunks", 1)))
+            _scaled_gw = max(1, gateway_service.redaction_concurrency - (_total_chunks - 1) * 2)
+            if _scaled_gw != gateway_service.redaction_concurrency:
+                logger.info(
+                    f"[CHUNKING] Scaling gateway concurrency "
+                    f"{gateway_service.redaction_concurrency} → {_scaled_gw} "
+                    f"({_total_chunks} chunk workers, subtract {(_total_chunks-1)*2} slots)"
                 )
+                gateway_service.redaction_concurrency = _scaled_gw
 
+        temp_text = [_replace_space_between_numbers(t) for t in page_texts]
 
-            # Save to bytes and upload to S3
-            output_buffer = io.BytesIO()
-            doc.save(output_buffer)
-            output_buffer.seek(0)
-            word_bytes = output_buffer.read()
+        redaction_result, markdown_output_redacted = await asyncio.gather(
+            gateway_service.redact_async_page_level(
+                text=temp_text, language=state["language_code"], min_confidence=0.6
+            ),
+            gateway_service.redact_async(text=markdown_output, language=state["language_code"]),
+        )
+        markdown_output = markdown_output_redacted.redacted_text
 
-            s3_helper = S3Helper(region_name=AWS_REGION)
-            bucket_name = state["s3_bucket"]
-            job_id = state["job_id"]
-            word_key = f"outputs/{job_id}/{pdf_filename}_redaction_report.docx"
-            s3_helper.upload_file(
-            bucket=bucket_name,
-            key=word_key,
-            data=word_bytes,
-            content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            )
-            logger.info("Redaction report Word document uploaded to S3", extra={"s3_bucket": bucket_name, "s3_key": word_key})
-            # state["redaction_report_docx"] = word_key
-        except Exception as docx_exc:
-            logger.warning(f"Failed to generate/upload Word redaction report: {docx_exc}")
-        
+        entity_map = {token.original_value: token.token_id for token in redaction_result.tokens}
+        # GatewayRedactionService.redact_async_page_level returns a single
+        # deduplicated token list for the whole document (no per-page maps).
+        # Apply the full entity_map to every page so masking actually runs.
+        page_entity_maps = [entity_map for _ in range(page_count)]
+        pii_positions_with_tokens = []
 
-
+        elapsed_ms = (time.time() - start_time) * 1000
         result = {
-            "first_page_text": markdown_output if markdown_output else "",  
+            "first_page_text": markdown_output,
             "redacted_text": redaction_result.redacted_text,
             "redaction_result": redaction_result,
             "pii_positions_with_tokens": pii_positions_with_tokens,
             "status": "processing",
             "entity_map": entity_map,
-            "node_timings": {
-                **(state.get("node_timings") or {}),
-                "redact_text_payslip": elapsed_ms
-            }
+            "page_entity_maps": page_entity_maps,
+            "node_timings": {**(state.get("node_timings") or {}), "redact_text_payslip": elapsed_ms},
         }
-        
-        logger.info("Results of redact text payslip node", extra={"result": result})
-
-        # Log state after node execution
-        logger.debug("[redact_text_payslip_node] NODE COMPLETE", extra={
-            "node": "redact_text_payslip",
-            "status": result["status"],
-            "pdf_filename": pdf_filename,
-            "page_count": page_count,
-            "extracted_text_length": len(full_text),
-            "redacted_text_length": len(redaction_result.redacted_text),
-            "pii_tokens_found": len(redaction_result.tokens),
-            "pii_positions_count": len(pii_positions_with_tokens),
-            "pages_with_pii": len(positions_by_page),
-            "mapping_stats": token_mapping_stats,
-            "elapsed_ms": elapsed_ms,
-            "node_timings": result["node_timings"]
+        logger.info("[redact_text_payslip_node] NODE COMPLETE", extra={
+            "node": "redact_text_payslip", "page_count": page_count,
+            "pii_tokens_found": len(redaction_result.tokens), "elapsed_ms": elapsed_ms,
         })
-        
         state["redacted_text"] = redaction_result.redacted_text
         state["redaction_result"] = redaction_result
         state["pii_positions_with_tokens"] = pii_positions_with_tokens
-        state["first_page_text"] = markdown_output if markdown_output else ""
+        state["page_entity_maps"] = page_entity_maps
+        state["first_page_text"] = markdown_output
         return result
-        
+
     except Exception as e:
         logger.error(f"[redact_text_payslip_node] ERROR: {str(e)}", exc_info=True)
-        return {
-            "error": f"Text redaction failed: {str(e)}",
-            "status": "error"
-        }
+        return {"error": f"Text redaction failed: {str(e)}", "status": "error"}
+
+
+def _mask_single_page_bytes(
+    page_num: int,
+    pdf_bytes: bytes,
+    entity_map: Dict[str, str],
+) -> tuple:
+    """
+    Mask PII on a single PDF page. Returns (page_num, single_page_pdf_bytes).
+    Thread-safe: opens its own fitz document.
+    """
+    import fitz as _fitz
+    import io as _io
+    doc = _fitz.open(stream=_io.BytesIO(pdf_bytes), filetype="pdf")
+    # Fix #6: short-circuit when there is no PII to mask on this page.
+    # Skips the expensive get_text("dict") + per-token search_for loop entirely.
+    if not entity_map:
+        single_doc = _fitz.open()
+        single_doc.insert_pdf(doc, from_page=page_num, to_page=page_num)
+        buf = _io.BytesIO()
+        single_doc.save(buf)
+        single_doc.close()
+        doc.close()
+        return page_num, buf.getvalue()
+    page = doc[page_num]
+    span_index = []
+    pending = []
+    if entity_map:
+        for block in page.get_text("dict")["blocks"]:
+            if block.get("type") == 0:
+                for line in block.get("lines", []):
+                    for sp in line.get("spans", []):
+                        span_index.append((_fitz.Rect(sp["bbox"]), sp.get("font", "helv"), max(sp.get("size", 10.0), 8.0)))
+        for old_text, new_text in entity_map.items():
+            if len(old_text.strip()) <= 3:
+                continue
+            for inst in page.search_for(old_text):
+                font_size, font_name = 10.0, "helv"
+                for sr, sf, ss in span_index:
+                    if sr.intersects(inst):
+                        font_name, font_size = sf, ss
+                        break
+                actual_h = font_size * 0.6
+                bbox_h = inst.y1 - inst.y0
+                if bbox_h > actual_h * 1.3:
+                    vc = (inst.y0 + inst.y1) / 2
+                    redact_rect = _fitz.Rect(inst.x0, vc - actual_h/2, inst.x1, vc + actual_h/2)
+                else:
+                    redact_rect = _fitz.Rect(inst.x0, inst.y0, inst.x1, inst.y1)
+                page.add_redact_annot(redact_rect, fill=(1, 1, 1))
+                pending.append((redact_rect, new_text, font_size, font_name, inst.x0))
+    if pending:
+        page.apply_redactions()
+    for redact_rect, new_text, font_size, font_name, inst_x0 in pending:
+        y_pos = redact_rect.y1 + font_size * 0.2
+        try:
+            page.insert_text((redact_rect.x0, y_pos), new_text, fontsize=font_size, fontname=font_name, color=(0,0,0))
+        except Exception:
+            try:
+                page.insert_text((inst_x0, y_pos), new_text, fontsize=font_size, fontname="helv", color=(0,0,0))
+            except Exception:
+                pass
+    single_doc = _fitz.open()
+    single_doc.insert_pdf(doc, from_page=page_num, to_page=page_num)
+    buf = _io.BytesIO()
+    single_doc.save(buf)
+    single_doc.close()
+    doc.close()
+    return page_num, buf.getvalue()
+
+
+def _render_page_and_upload(
+    page_num: int,
+    pdf_bytes: bytes,
+    bucket_name: str,
+    job_id: str,
+    s3_helper: "S3Helper",
+    abs_page_num: int = 0,
+) -> Dict[str, Any]:
+    """
+    Render a single PDF page to 150 DPI PNG and upload to S3.
+    abs_page_num is the 1-indexed absolute page used for the S3 key (0 = use page_num+1).
+    Thread-safe: opens its own fitz document.
+    """
+    import fitz as _fitz
+    import io as _io
+    doc = _fitz.open(stream=_io.BytesIO(pdf_bytes), filetype="pdf")
+    pix = doc[page_num].get_pixmap(dpi=150)
+    img_bytes = pix.tobytes("png")
+    doc.close()
+    key = f"outputs/{job_id}/masked_page_{abs_page_num if abs_page_num else page_num + 1}.png"
+    s3_helper.upload_file(bucket=bucket_name, key=key, data=img_bytes, content_type="image/png")
+    return {"page": page_num + 1, "bucket": bucket_name, "s3_key": key, "format": "png", "size": len(img_bytes)}
+
 
 async def mask_text_payslip_node_global(state: Dict[str, Any]) -> Dict[str, Any]:
-    
-    import fitz
-    import io
-    s = time.time()
+    """
+    Node 2b: Mask PII text in PDF using parallel per-page processing.
+    In chunk mode processes only chunk pages and uploads to chunk-specific S3 key.
+    """
+    start_time = time.time()
     pdf_bytes = state["pdf_bytes"]
-    entity_map = state["entity_map"]  # {old_text: new_text}
+    entity_map = state["entity_map"]
+    page_entity_maps = state.get("page_entity_maps") or []
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    total_replacements = 0
-    # entity_map = {"Mevrouw R.J. Bakker": "Person_1", "8.1 (0108-3108)": "PHONENUMBER_2"}
-    for page_num in range(len(doc)):
-        page = doc[page_num]
-        words = page.get_text("words")
-        if len(entity_map.items())>0:
-            for old_text, new_text in entity_map.items():
-                if len(old_text.strip()) > 3:
-                    text_instances = page.search_for(old_text)
-                    if not text_instances:
-                        continue
-                    for inst in text_instances:
-                        # Try to get font and font size from the words in the bbox
-                        font_size = 10.0  # default
-                        font_name = "helv"  # default
-                        for word_tuple in words:
-                            word_bbox = fitz.Rect(word_tuple[0], word_tuple[1], word_tuple[2], word_tuple[3])
-                            if word_bbox.intersects(inst):
-                                font_size = max((word_tuple[3] - word_tuple[1]) * 0.7, 8.0)
-                                # Try to get font name if available (pdfplumber doesn't provide, but fitz does in spans)
-                                # We'll use spans for more accuracy
-                                for span in page.get_text("dict")["blocks"]:
-                                    if span.get("type") == 0:
-                                        for line in span.get("lines", []):
-                                            for sp in line.get("spans", []):
-                                                span_bbox = fitz.Rect(sp["bbox"])
-                                                if span_bbox.intersects(inst):
-                                                    font_name = sp.get("font", "helv")
-                                                    font_size = sp.get("size", font_size)
-                                                    break
-                                break
+    chunk_mode = state.get("chunk_mode", False)
+    chunk_info = state.get("chunk_info")
 
-                        actual_text_height = font_size * 0.6
-                        bbox_height = inst.y1 - inst.y0
-                        if bbox_height > actual_text_height * 1.3:
-                            vertical_center = (inst.y0 + inst.y1) / 2
-                            adjusted_y0 = vertical_center - (actual_text_height / 2)
-                            adjusted_y1 = vertical_center + (actual_text_height / 2)
-                            redact_rect = fitz.Rect(inst.x0, adjusted_y0, inst.x1, adjusted_y1)
-                        else:
-                            redact_rect = fitz.Rect(inst.x0, inst.y0, inst.x1, inst.y1)
+    import fitz  # lazy: avoid top-level segfault
+    _doc_tmp = fitz.open(stream=io.BytesIO(pdf_bytes), filetype="pdf")
+    total_pages = len(_doc_tmp)
+    _doc_tmp.close()
 
-                        # Redact the old text (cover with white)
-                        page.add_redact_annot(redact_rect, fill=(1, 1, 1))
-                        page.apply_redactions()
+    if chunk_mode and chunk_info:
+        page_start_1idx = chunk_info.get("page_start", 1)
+        page_end_1idx = chunk_info.get("page_end", total_pages)
+        start_idx = page_start_1idx - 1
+        end_idx = page_end_1idx
+    else:
+        start_idx = 0
+        end_idx = total_pages
+    n_pages = end_idx - start_idx
 
-                        y_position = redact_rect.y1 + (font_size) * 0.2
-                        try:
-                            page.insert_text(
-                                (redact_rect.x0, y_position),
-                                new_text,
-                                fontsize=font_size,
-                                fontname=font_name,
-                                color=(0, 0, 0),
-                                render_mode=2
-                            )
-                            total_replacements += 1
-                        except Exception as e:
-                            try:
-                                page.insert_text(
-                                    (inst.x0, y_position),
-                                    new_text,
-                                    fontsize=font_size,
-                                    fontname="helv",
-                                    color=(0, 0, 0),
-                                    render_mode=2
-                                )
-                                total_replacements += 1
-                            except Exception as e2:
-                                pass
+    loop = asyncio.get_running_loop()
+    pool = _get_thread_pool(min_workers=n_pages)
+    mask_sem = asyncio.Semaphore(min(n_pages, (os.cpu_count() or 1) * 4))
 
-    # Replace digit,digit → digit*digit so the LLM cannot confuse comma with period
-    # comma_subs = _replace_numeric_commas_in_doc(doc)
-    # logger.info(f"[mask_text_payslip_node] Numeric-comma substitutions made: {comma_subs}")
+    async def _bounded_mask(abs_page_num):
+        async with mask_sem:
+            rel_idx = abs_page_num - start_idx
+            page_map = page_entity_maps[rel_idx] if rel_idx < len(page_entity_maps) else entity_map
+            return await loop.run_in_executor(pool, _mask_single_page_bytes, abs_page_num, pdf_bytes, page_map)
 
+    page_results = await asyncio.gather(*[_bounded_mask(i) for i in range(start_idx, end_idx)])
+    page_results = sorted(page_results, key=lambda x: x[0])
+
+    merged_doc = fitz.open()
+    for _, page_bytes_out in page_results:
+        pg_doc = fitz.open(stream=io.BytesIO(page_bytes_out), filetype="pdf")
+        merged_doc.insert_pdf(pg_doc)
+        pg_doc.close()
     output_buffer = io.BytesIO()
-    doc.save(output_buffer)
-    doc.close()
-    e = time.time()
-    print(f"Total replacements made: {total_replacements}")
-    print(f"Time taken: {e - s:.2f} seconds")
+    merged_doc.save(output_buffer)
+    merged_doc.close()
 
-    # Upload to S3
     s3_helper = S3Helper(region_name=AWS_REGION)
     bucket_name = state["s3_bucket"]
     job_id = state["job_id"]
     pdf_filename = state["pdf_filename"]
-    key = f"outputs/{job_id}/redacted_{pdf_filename}"
-    s3_helper.upload_file(
-        bucket=bucket_name,
-        key=key,
-        data=output_buffer.getvalue(),
-        content_type="application/pdf"
-    )
+    if chunk_mode and chunk_info:
+        chunk_id = chunk_info.get("chunk_id", 0)
+        key = f"outputs/{job_id}/redacted_chunk_{chunk_id}_{pdf_filename}"
+    else:
+        key = f"outputs/{job_id}/redacted_{pdf_filename}"
+    s3_helper.upload_file(bucket=bucket_name, key=key, data=output_buffer.getvalue(), content_type="application/pdf")
     logger.info("pdf with masked text uploaded to s3", extra={"s3_bucket": bucket_name, "s3_key": key})
     state["redacted_pdf_filepath"] = key
 
-    logger.info("state of redact text node", extra={"state": state})
-    elapsed_ms = (time.time() - s) * 1000
-    logger.info("[mask_text_payslip_node_global] Node completed", extra={
-        "node_execution_time_ms": elapsed_ms,
-        "node_execution_time_seconds": round(elapsed_ms / 1000, 2)
+    elapsed_ms = (time.time() - start_time) * 1000
+    state["node_timings"] = {**(state.get("node_timings") or {}), "mask_text_payslip": elapsed_ms}
+    logger.info("[mask_text_payslip_node_global] NODE COMPLETE", extra={
+        "pages_processed": n_pages, "chunk_mode": chunk_mode, "elapsed_ms": elapsed_ms,
     })
     return state
 
+
 async def mask_images_payslip_node_global(state: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Node 3: Render PDF pages as images and mask PII locations visually.
-    Uses PIL to draw white rectangles and overlay redacted text.
+    Node 3: Render PDF pages as images in parallel and upload to S3.
+    In chunk mode uses absolute page numbers for S3 keys (Bug 5 fix — no collision).
     """
     start_time = time.time()
-    logger.info("[mask_images_payslip_node] Starting page rendering and PII masking")
-    logger.info("state of mask images node", extra={"state": state})
+    logger.info("[mask_images_payslip_node] Starting parallel page rendering")
     try:
-        import fitz
-        from PIL import Image, ImageDraw, ImageFont
-        import io
         s3_helper = S3Helper(region_name=AWS_REGION)
-        logger.info("Downloading redacted PDF for image masking from S3", extra={"s3_bucket": state["s3_bucket"], "s3_key": state["redacted_pdf_filepath"]})
         pdf_bytes = s3_helper.download_file(state["s3_bucket"], state["redacted_pdf_filepath"])
-        # pdf_bytes = state["pdf_bytes"]
-        pii_positions = state.get("pii_positions_with_tokens", [])
-        pdf_filename = state.get("pdf_filename", "unknown.pdf")
-        
-        logger.info(f"📄 Masking PII in: {pdf_filename}")
-        logger.info(f"📍 Total PII positions to mask: {len(pii_positions)}")
-        
-        # Group by page for logging
-        positions_by_page = {}
-        for page_num, bbox, token_id, original_value in pii_positions:
-            if page_num not in positions_by_page:
-                positions_by_page[page_num] = []
-            positions_by_page[page_num].append((bbox, token_id, original_value))
-        
-        for page_num in sorted(positions_by_page.keys()):
-            logger.info(f"  Page {page_num + 1}: {len(positions_by_page[page_num])} regions to mask")
-        
-        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-        masked_page_images = []
-        total_masked = 0
-        
-        # Try to load a font for text renderin        
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            page_start = time.time()
 
-            # Enrich page with table grid-lines so the LLM can see row/column structure
-            # n_tables = draw_table_lines_on_page(page)
-            # logger.info(f"🗃️ Page {page_num + 1}: drew lines for {n_tables} table(s)")
+        chunk_mode = state.get("chunk_mode", False)
+        chunk_info = state.get("chunk_info")
 
-            # Render page as image (300 DPI for quality)
-            pix = page.get_pixmap(dpi=300)
-            
-            logger.info(f"🖼️ Page {page_num + 1}: Rendered at 300 DPI ({pix.width}x{pix.height})")
-            
-            # Convert to PIL Image for masking
-            img_data = pix.tobytes("png")
-            img = Image.open(io.BytesIO(img_data))
-            draw = ImageDraw.Draw(img)
-            
-            # Convert back to bytes
-            img_bytes_io = io.BytesIO()
-            img.save(img_bytes_io, format='PNG')
-            masked_img_bytes = img_bytes_io.getvalue()
-            
-            s3_helper = S3Helper(region_name=AWS_REGION)
-            bucket_name = state["s3_bucket"]
-            key = f"outputs/{state['job_id']}/masked_page_{page_num + 1}.png"
-            s3_helper.upload_file(
-                bucket=bucket_name,
-                key=key,
-                data=masked_img_bytes,
-                content_type="image/png"
-            )
+        import fitz  # lazy: avoid top-level segfault
+        _doc_tmp = fitz.open(stream=pdf_bytes, filetype="pdf")
+        n_pages = len(_doc_tmp)
+        _doc_tmp.close()
 
-            masked_page_images.append({
-                'data': masked_img_bytes,
-                'page': page_num + 1,
-                'format': 'png',
-                'size': len(masked_img_bytes)
-            })
-            
-            page_elapsed = (time.time() - page_start) * 1000
-        doc.close()
-        
+        page_start_abs = chunk_info.get("page_start", 1) if (chunk_mode and chunk_info) else 1
+        if chunk_mode and chunk_info:
+            logger.info(f"[mask_images_payslip_node] CHUNK MODE {n_pages} pages (abs start {page_start_abs})")
+
+        bucket_name = state["s3_bucket"]
+        job_id_val = state["job_id"]
+        shared_s3 = S3Helper(region_name=AWS_REGION)
+        _cpu_count = os.cpu_count() or 1
+        render_concurrency = MAX_PARALLEL_PAGES if MAX_PARALLEL_PAGES > 0 else min(n_pages, _cpu_count * 4)
+
+        loop = asyncio.get_running_loop()
+        pool = _get_thread_pool(min_workers=render_concurrency)
+        render_sem = asyncio.Semaphore(render_concurrency)
+
+        async def _bounded_render(relative_page_idx):
+            async with render_sem:
+                abs_page = page_start_abs + relative_page_idx
+                result = await loop.run_in_executor(
+                    pool, _render_page_and_upload,
+                    relative_page_idx, pdf_bytes, bucket_name, job_id_val, shared_s3, abs_page
+                )
+                if chunk_mode:
+                    result["page"] = abs_page
+                return result
+
+        page_results = await asyncio.gather(*[_bounded_render(i) for i in range(n_pages)])
+        masked_page_images = sorted(page_results, key=lambda x: x["page"])
+
+        state["pdf_bytes"] = None  # free memory after rendering
+
         elapsed_ms = (time.time() - start_time) * 1000
-        
-        logger.info(f"✅ Image masking complete:")
-        logger.info(f"  Pages processed: {len(masked_page_images)}")
-        logger.info(f"  Total PII regions masked: {total_masked}")
-        logger.info(f"  Total processing time: {elapsed_ms:.2f}ms")
-        logger.info(f"  Average per page: {elapsed_ms / len(masked_page_images):.1f}ms")
-        
+        logger.info(f"[mask_images_payslip_node] NODE COMPLETE: {n_pages} pages in {elapsed_ms:.0f}ms")
         result = {
             "masked_page_images": masked_page_images,
             "status": "processing",
-            "node_timings": {
-                **(state.get("node_timings") or {}),
-                "mask_images_payslip": elapsed_ms
-            }
+            "node_timings": {**(state.get("node_timings") or {}), "mask_images_payslip": elapsed_ms},
         }
-        
-        # Log state after node execution
-        logger.info("[mask_images_payslip_node] ✅ NODE COMPLETE", extra={
-            "node": "mask_images_payslip",
-            "status": result["status"],
-            "pdf_filename": pdf_filename,
-            "pages_processed": len(masked_page_images),
-            "total_pii_masked": total_masked,
-            "pii_positions_input": len(pii_positions),
-            "pages_with_pii": len(positions_by_page),
-            "masked_pages_info": [{"page": img["page"], "format": img["format"], "size": img["size"]} for img in masked_page_images],
-            "elapsed_ms": elapsed_ms,
-            "node_timings": result["node_timings"]
-        })
-        
         state["masked_page_images"] = masked_page_images
         return result
-        
+
     except Exception as e:
-        logger.error(f"[mask_images_payslip_node] ❌ ERROR: {str(e)}", exc_info=True)
-        return {
-            "error": f"Image masking failed: {str(e)}",
-            "status": "error"
-        }
+        logger.error(f"[mask_images_payslip_node] ERROR: {str(e)}", exc_info=True)
+        return {"error": f"Image masking failed: {str(e)}", "status": "error"}
 
 
 async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[str, Any]:
@@ -1156,22 +1236,30 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
     """
     start_time = time.time()
     logger.info("[extract_per_page_payslip_node] Starting parallel per-page extraction")
-    #print(f"markdown text from 1st page of pdf for anchor key extraction", state["first_page_text"])
-    logger.info("current state of graph", extra={"state": state["first_page_text"]})
     try:
+        import fitz  # lazy: avoid top-level segfault
         from prompts.prompt_builder import build_extraction_prompt
         
         masked_page_images = state["masked_page_images"]
         fields_to_extract = state["fields_needed"]
         grid_list = state["gridlist"]
+        meta_data = state.get("meta_data", False) or False
+        bucket_name = state["s3_bucket"]
+        s3_helper = S3Helper(region_name=AWS_REGION)
         logger.info("here is the context for fields required", extra={"context": state["contextList"] if state["contextList"] else "No context provided"})
         logger.info(f"Extracting {len(fields_to_extract)} fields from {len(masked_page_images)} pages IN PARALLEL")
         
+        # ====== ROUTING ======
+        # Spanish payslips currently produce better results through the generic
+        # employee-segmentation flow, so route ALL languages through it.
+        # To re-enable the Spanish single-page template path, restore this to:
+        #     use_spanish_template = state["language_code"] in ("sp", "es")
+        use_spanish_template = False
+
         # ====== FETCH PAYSLIP PROMPT FROM DYNAMODB ======
-        logger.info("[extract_per_page_payslip_node] Fetching PAYSLIP_PROMPT from DynamoDB")
-        if state["language_code"] == "sp":
-            system_prompt = Payslip_System_Prompt
-            prompt_id = "PAYSLIP_PROMPT"
+        logger.info("[extract_per_page_payslip_node] Fetching payslip prompt from DynamoDB", extra={"meta_data": meta_data})
+        if use_spanish_template:
+            prompt_id = "PAYSLIP_PROMPT_WITH_METADATA" if meta_data else "PAYSLIP_PROMPT_WITHOUT_METADATA"
             try:   
                 prompt_item = dynamodb_helper.get_item(
                     table_name=PROMPTS_TABLE_NAME,
@@ -1197,13 +1285,13 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
             except ValueError:
                 raise
             except Exception as e:
-                error_msg = f"Unexpected DynamoDB error for prompt 'PAYSLIP_PROMPT': {str(e)}"
+                error_msg = f"Unexpected DynamoDB error for prompt '{prompt_id}': {str(e)}"
                 logger.error(error_msg, exc_info=True)
                 raise RuntimeError(error_msg) from e            
         else:
-            system_prompt = Default_System_Prompt 
             prompt_id_emp = "DOC_SEPERATOR_PROMPT"
-            prompt_id = "DEFAULT_PROMPT"    
+            prompt_id = "PAYSLIP_PROMPT_WITH_METADATA" if meta_data else "PAYSLIP_PROMPT_WITHOUT_METADATA"
+            logger.info("[extract_per_page_payslip_node] Fetching prompts for employee segmentation from DynamoDB")
             try:
                 prompt_item = dynamodb_helper.get_item(
                     table_name=PROMPTS_TABLE_NAME,
@@ -1237,20 +1325,83 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
             except ValueError:
                 raise
             except Exception as e:
-                error_msg = f"Unexpected DynamoDB error for prompt 'PAYSLIP_PROMPT': {str(e)}"
+                error_msg = f"Unexpected DynamoDB error for prompt '{prompt_id}': {str(e)}"
                 logger.error(error_msg, exc_info=True)
                 raise RuntimeError(error_msg) from e  
         ###################### Change made by rahul on 26-12-2025 to extract dynamic employees range ###################
-        logger.info("current state of graph", extra={"state": state})
-        if state["language_code"] != "sp":
+        # ── CHUNK MODE SHORTCUT ────────────────────────────────────────────────────────────
+        # In chunk mode the coordinator already ran anchor detection + segment_pdf_by_employee
+        # for the full document and placed the per-employee page ranges in
+        # chunk_info["employee_segments"]. Re-running those steps (1 LLM call +
+        # full PDF page scan) costs 30-50 s per chunk worker and is the primary
+        # cause of the 900 s Lambda timeout.
+        #
+        # We must use the REAL employee segments here, not a naive 4-page batch
+        # over the chunk's page window. Naive batching produces groups that
+        # straddle two employees (e.g. [21-24] covering pages 21-22 of EMP_A and
+        # 23-24 of EMP_B), which causes the LLM to extract fields for BOTH
+        # employees, leading to duplicated employees in the final output.
+        _skip_segmentation = False
+        _seg_chunk_mode = state.get("chunk_mode", False)
+        _seg_chunk_info = state.get("chunk_info")
+        if not use_spanish_template and _seg_chunk_mode and _seg_chunk_info:
+            _cp_start = _seg_chunk_info.get("page_start", 1)
+            _cp_end   = _seg_chunk_info.get("page_end", _cp_start)
+            _real_segments = _seg_chunk_info.get("employee_segments") or []
+            employees_dict = []
+            _emp_ctr = 1
+
+            if _real_segments:
+                # Preferred path: real employee boundaries. Split each segment
+                # into 4-page sub-groups (matches the non-chunked branch below)
+                # so each Bedrock call stays within image-payload limits.
+                for _seg in _real_segments:
+                    _seg_sp = _seg.get("start_page")
+                    _seg_ep = _seg.get("end_page")
+                    if _seg_sp is None or _seg_ep is None:
+                        continue
+                    for _sub_start in range(_seg_sp, _seg_ep + 1, 4):
+                        _sub_end = min(_sub_start + 3, _seg_ep)
+                        employees_dict.append({
+                            f"Employee{_emp_ctr}": {
+                                "startpage": _sub_start,
+                                "endpage": _sub_end,
+                            }
+                        })
+                        _emp_ctr += 1
+                logger.info(
+                    f"[CHUNKING] Used real employee segments: "
+                    f"{len(_real_segments)} employees → {len(employees_dict)} sub-groups "
+                    f"for page range {_cp_start}-{_cp_end}",
+                    extra={"chunk_id": _seg_chunk_info.get("chunk_id"),
+                           "employees": len(_real_segments),
+                           "groups": len(employees_dict)},
+                )
+            else:
+                # Fallback: coordinator didn't pass segments (older invocation
+                # or detection failed). Use naive 4-page batching — this can
+                # straddle employee boundaries and cause duplicate entries,
+                # but is better than re-running anchor detection.
+                logger.warning(
+                    f"[CHUNKING] No employee_segments in chunk_info — "
+                    f"falling back to naive 4-page batching (may duplicate "
+                    f"employees on group boundaries)"
+                )
+                for _abs_start in range(_cp_start, _cp_end + 1, 4):
+                    _abs_end = min(_abs_start + 3, _cp_end)
+                    employees_dict.append({
+                        f"Employee{_emp_ctr}": {"startpage": _abs_start, "endpage": _abs_end}
+                    })
+                    _emp_ctr += 1
+            _skip_segmentation = True
+        # ── END CHUNK MODE SHORTCUT ────────────────────────────────────────────────────────
+
+        if not use_spanish_template and not _skip_segmentation:
             """Get the exact anchor field key name in doc"""
             logger.info("markdown text from 1st page of pdf for anchor key extraction", extra={"first_page_text": state["first_page_text"]})
             anchor_result = await extract_data_with_llm_async(
-                image_data=masked_page_images[0]['data'],
-                prompt=emp_prompt_template.format(doc_anchor_fields=doc_anchor_fields, markdown_text=state["first_page_text"], type_hint="text"),
-                system_prompt=Doc_Seperator_System_Prompt,
-                job_id=state.get("job_id"),
-                purpose="Payslip",
+                image_data=_load_masked_page_bytes(masked_page_images[0], s3_helper, bucket_name),
+                prompt=emp_prompt_template.format(doc_anchor_fields=doc_anchor_fields, markdown_text=state["first_page_text"], type_hint="text")
             )
             print(anchor_result)
             logger.info("Anchor extraction result for employee segmentation", extra={"anchor_result": anchor_result})
@@ -1267,11 +1418,42 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                 ]
             else:
                 logger.info("Performing employee segmentation based on anchor result")
+
+                # ── In chunk mode extract only this chunk's PDF pages for segmentation ──
+                # This avoids scanning the full document (e.g. 1071 pages) when only
+                # 421 pages are relevant, which was a major source of timeout.
+                _seg_chunk_mode = state.get("chunk_mode", False)
+                _seg_chunk_info = state.get("chunk_info")
+                if _seg_chunk_mode and _seg_chunk_info:
+                    _seg_page_start = _seg_chunk_info.get("page_start", 1)  # 1-indexed
+                    _seg_page_end   = _seg_chunk_info.get("page_end")        # 1-indexed inclusive
+                    _full_doc_tmp = fitz.open(stream=io.BytesIO(state["pdf_bytes"]), filetype="pdf")
+                    _chunk_doc_tmp = fitz.open()
+                    _chunk_doc_tmp.insert_pdf(_full_doc_tmp,
+                                              from_page=_seg_page_start - 1,
+                                              to_page=_seg_page_end - 1)
+                    _seg_pdf_bytes = _chunk_doc_tmp.tobytes()
+                    _chunk_doc_tmp.close()
+                    _full_doc_tmp.close()
+                    _seg_page_offset = _seg_page_start - 1  # absolute = relative + offset
+                    logger.info(f"[CHUNKING] segment_pdf_by_employee: scanning chunk pages "
+                                f"{_seg_page_start}-{_seg_page_end} only (not full PDF)")
+                else:
+                    _seg_pdf_bytes   = state["pdf_bytes"]
+                    _seg_page_offset = 0
+
                 segments = segment_pdf_by_employee(
                     anchor_label=anchor_result,
-                    pdf_bytes=state["pdf_bytes"],
+                    pdf_bytes=_seg_pdf_bytes,
                     verbose=False,
                 )
+
+                # Re-apply absolute page offset when chunk-only PDF was used
+                if _seg_page_offset > 0:
+                    for _s in segments:
+                        _s["start_page"] += _seg_page_offset
+                        _s["end_page"]   += _seg_page_offset
+
                 logger.info("Employee segmentation results", extra={"segments": segments})
 
                 if not segments:
@@ -1303,7 +1485,7 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                     for employee_dict in employees_dict:
                         for employee, pages in employee_dict.items():
                             print(f"{employee} -> startpage: {pages['startpage']}, endpage: {pages['endpage']}")
-        if state["language_code"] == "sp":
+        if use_spanish_template:
             async def process_single_page(page_info):
                 """Process a single page asynchronously"""
                 page_num = page_info['page']
@@ -1325,8 +1507,13 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                     page_prompt = f"Extract these fields from the payslip image: {', '.join(fields_to_extract)}"
                 
                 # Send to LLM for extraction (async)
-                llm_result = await extract_data_with_llm_async(page_info['data'], page_prompt,system_prompt=system_prompt, job_id=state.get("job_id"), purpose="Payslip")
-                
+                page_bytes = _load_masked_page_bytes(page_info, s3_helper, bucket_name)
+                llm_result = await extract_data_with_llm_async(page_bytes, page_prompt)
+
+                llm_result_preview = llm_result[:1000] if isinstance(llm_result, str) else str(llm_result)[:1000]
+                logger.info(f"[extract_per_page_payslip_node] LLM raw response payslip (page={page_num}) preview={llm_result_preview}")
+                logger.info("[extract_per_page_payslip_node] LLM raw response payslip (page)", extra={"page": page_num, "llm_result_preview": llm_result_preview})
+
                 # Parse result
                 parsed_result = {}
                 if isinstance(llm_result, str):
@@ -1345,6 +1532,7 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                 chunk = {
                     "file": state["pdf_filename"],
                     "page": page_num,
+                    "document_id": state.get("document_id", ""),
                     "llm_result": parsed_result,
                     "llm_processing_successful": bool(parsed_result)
                 }
@@ -1361,19 +1549,78 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
                 for page_info in masked_page_images
             ])
         else:
-            
             logger.info("grid list to be extracted", extra={"grid_list": grid_list})
             logger.info("fields_to_extract:", extra={"fields_to_extract": fields_to_extract})
+
+            # ===== CHUNKING: filter employees to this chunk's page range =====
+            chunk_mode_ex = state.get("chunk_mode", False)
+            chunk_info_ex = state.get("chunk_info")
+            chunk_page_start = chunk_info_ex.get("page_start", 1) if (chunk_mode_ex and chunk_info_ex) else 1
+            chunk_page_end = chunk_info_ex.get("page_end") if (chunk_mode_ex and chunk_info_ex) else None
+
+            if chunk_mode_ex and chunk_info_ex and chunk_page_end is not None:
+                offset = chunk_page_start - 1
+                filtered = []
+                for emp_d in employees_dict:
+                    for ename, epages in emp_d.items():
+                        sp, ep = epages['startpage'], epages['endpage']
+                        if sp <= chunk_page_end and ep >= chunk_page_start:
+                            filtered.append({ename: {
+                                "startpage": max(sp, chunk_page_start) - offset,
+                                "endpage":   min(ep, chunk_page_end)   - offset,
+                            }})
+                employees_dict = filtered
+                logger.info(f"[CHUNKING] Filtered to {len(employees_dict)} employee groups for pages {chunk_page_start}-{chunk_page_end}")
+            # ===== END CHUNKING =====
+
+            # ── Bedrock concurrency: use full value per chunk worker ──
+            # Bedrock already has exponential retry on throttling (429/503).
+            # Each Lambda runs in isolation — dividing by total_chunks halved
+            # throughput for no gain. Use the full configured concurrency so
+            # each chunk worker completes as fast as possible.
+            _scaled_bedrock = BEDROCK_REQUEST_CONCURRENCY
+            logger.info(
+                f"[CHUNKING] Bedrock concurrency: using full {_scaled_bedrock} "
+                f"(retry handles any throttling)"
+            )
+
+            _emp_sem = asyncio.Semaphore(_scaled_bedrock)
+
+            async def _bounded_process_employee(**kwargs):
+                async with _emp_sem:
+                    return await process_employee(**kwargs)
+
             tasks = []
             for emp_dict in employees_dict:
                 for employee_name, pages in emp_dict.items():
                     start_page = pages['startpage']
                     end_page = pages['endpage']
-                    if end_page-start_page > 5:
-                        logger.warning(f"Employee {employee_name} has a large page range ({start_page}-{end_page}). Consider breaking it down for better performance.")
-                    else:
-                        tasks.append(process_employee(filename=state["pdf_filename"], employee_name=employee_name, start_page=start_page, end_page=end_page, image_data_list=masked_page_images, prompt=base_prompt_template.format(fields_to_extract=fields_to_extract, grid_list=grid_list, context_list=state["contextList"] if state["contextList"] else "", input_json=json.dumps(state["input_json"]),list_of_redacted_entitites =[token.token_id for token in  state["redaction_result"].tokens] if state["redaction_result"] else []), job_id=state.get("job_id"), purpose="Payslip"))
+                    if end_page - start_page > 5:
+                        logger.warning(f"Employee {employee_name} large range ({start_page}-{end_page}), processing anyway.")
+                    tasks.append(_bounded_process_employee(
+                        filename=state["pdf_filename"], employee_name=employee_name,
+                        start_page=start_page, end_page=end_page,
+                        image_data_list=masked_page_images,
+                        document_id=state.get("document_id", ""),
+                        prompt=base_prompt_template.format(
+                            fields_to_extract=fields_to_extract, grid_list=grid_list,
+                            context_list=state["contextList"] if state["contextList"] else "",
+                            input_json=json.dumps(state["input_json"]),
+                            list_of_redacted_entitites=[
+                                token.token_id for token in state["redaction_result"].tokens
+                            ] if state["redaction_result"] else []
+                        )
+                    ))
+            logger.info(f"[extract_per_page] Starting bounded extraction: {len(tasks)} groups, concurrency={_scaled_bedrock} (BEDROCK_REQUEST_CONCURRENCY={BEDROCK_REQUEST_CONCURRENCY})")
             all_chunks = await asyncio.gather(*tasks)
+
+            # Restore absolute page numbers if in chunk mode
+            if chunk_mode_ex and chunk_info_ex and chunk_page_start > 1:
+                page_offset = chunk_page_start - 1
+                for ch in all_chunks:
+                    if isinstance(ch, dict) and 'page' in ch:
+                        ch['page'] = ch['page'] + page_offset
+                logger.info(f"[CHUNKING] Restored absolute page numbers (offset +{page_offset})")
         
         
         extraction_result = {
@@ -1383,7 +1630,6 @@ async def extract_per_page_payslip_node_global(state: Dict[str, Any]) -> Dict[st
         
         elapsed_ms = (time.time() - start_time) * 1000
         logger.info(f"[extract_per_page_payslip_node] ✅ PARALLEL extraction completed: {len(all_chunks)} pages in {elapsed_ms:.2f}ms")
-        logger.info("extractation_result", extra={"extraction_result": extraction_result})
 
         result = {
             "extraction_result": extraction_result,
@@ -1433,7 +1679,6 @@ async def format_payslip_output_node_global(state: Dict[str, Any]) -> Dict[str, 
     
     try:
         from models.output_schema import ExtractionResponse
-        logger.info("state:%s", state)
         state["pdf_bytes"] = ""  # Clear PDF bytes to save memory
         extraction_result = state.get("extraction_result", {})
         redaction_result = state.get("redaction_result")
@@ -1470,6 +1715,7 @@ async def format_payslip_output_node_global(state: Dict[str, Any]) -> Dict[str, 
             extraction_result=extraction_result,
             bu=state.get("bu", ""),
             version=state.get("version", ""),
+            meta_data=state.get("meta_data", False) or False,
             # request_identifier=state.get("request_identifier", ""),
             # message_type_version="1.0",
             field_list=state.get("fields_needed", []),
@@ -1502,13 +1748,9 @@ async def format_payslip_output_node_global(state: Dict[str, Any]) -> Dict[str, 
             "status": result["status"],
             "entities_unmasked": len(entity_maps),
             "chunks_processed": len(extraction_result.get('all_chunks', [])),
-            "request_identifier": state.get("request_identifier", ""),
             "elapsed_ms": elapsed_ms,
-            "total_processing_time_ms": total_time,
             "node_timings": result["node_timings"]
         })
-        logger.info("final result of payslip extraction", extra={"result": result})
-        logger.info("final states of payslip extraction", extra={"state": state})
         return result
         
     except Exception as e:

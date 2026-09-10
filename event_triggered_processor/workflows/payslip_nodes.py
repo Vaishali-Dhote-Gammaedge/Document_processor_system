@@ -760,7 +760,7 @@ async def export_to_excel_node(state: dict) -> dict:
     """
     Node: Export extracted dataframes to Excel and upload to S3.
     Appends new document data as new rows in the same sheet in S3.
-    Uses xlsxwriter for writing.
+    Uses openpyxl for writing.
     """
     start_time = time.time()
     logger.info("[export_to_excel_node] Starting formatting and export to Excel")
@@ -789,9 +789,9 @@ async def export_to_excel_node(state: dict) -> dict:
             else:
                 raise
 
-        # Write updated DataFrame to Excel in memory using xlsxwriter
+       # Write updated DataFrame to Excel in memory using openpyxl
         output_buffer = io.BytesIO()
-        with pd.ExcelWriter(output_buffer, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(output_buffer, engine='openpyxl') as writer:
             updated_df.to_excel(writer, index=False, sheet_name=sheet_name)
         output_buffer.seek(0)
         excel_bytes = output_buffer.read()

@@ -177,7 +177,7 @@ async def v2e_locate_pages(state: ProcessingState) -> ProcessingState:
         llm_response_dict = await llm_service.chat_completion(
             messages=[{"role": "user", "content": user_prompt}],
             job_id=state.get("job_id"),
-            purpose="V_2e",
+            purpose="RawTextToLLM_2e",
         )
 
         logger.info("[v2e_locate_pages] Raw LLM response before JSON parse", extra={
@@ -434,7 +434,8 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                             "confidenceScore": value_item.get("confidenceScore", ""),
                             "pageNumber": remapped_page_number,
                             "sectionName": value_item.get("sectionName", ""),
-                            "documentId": value_item.get("documentId", document_id),
+                            # Always force the correct documentId — never trust the LLM's value
+                            "documentId": document_id,
                         })
 
                     if not normalized_values:
@@ -497,11 +498,43 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                 best_by_key[key] = grid_item
         merged_grids = list(best_by_key.values())
 
+        # Always force the correct documentId on every grid + row fieldValue —
+        # regardless of meta_data — since node7_format_validate (which normally
+        # does this) is never run per-chunk in the v2e pipeline (_process_chunk
+        # only runs node1..node6). Without this, non-metaData grids keep
+        # whatever (often empty/wrong) documentId the LLM returned.
+        for grid_item in merged_grids:
+            if not isinstance(grid_item, dict):
+                continue
+            # Rebuild the dict so documentId appears right after gridKey/gridName
+            # (instead of being appended at the end) — matches the key order used
+            # elsewhere (node7_format_validate) for consistency in the API response.
+            reordered = {
+                "gridKey": grid_item.get("gridKey", ""),
+                "gridName": grid_item.get("gridName", grid_item.get("gridKey", "")),
+                "documentId": document_id,
+            }
+            reordered.update({
+                k: v for k, v in grid_item.items()
+                if k not in ("gridKey", "gridName", "documentId")
+            })
+            grid_item.clear()
+            grid_item.update(reordered)
+            for row in grid_item.get("rowList", []) or []:
+                if not isinstance(row, dict):
+                    continue
+                for field_item in row.get("fieldValuesList", []) or []:
+                    if not isinstance(field_item, dict):
+                        continue
+                    for fv in field_item.get("fieldValues", []) or []:
+                        if not isinstance(fv, dict):
+                            continue
+                        fv["documentId"] = document_id
+
         if meta_data:
             for grid_item in merged_grids:
                 if not isinstance(grid_item, dict):
                     continue
-                grid_item.setdefault("documentId", document_id)
                 grid_item.setdefault("pageNumber", "")
                 grid_item.setdefault("sectionName", "")
                 grid_item.setdefault("confidenceScore", "")
@@ -521,7 +554,6 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                             fv.setdefault("confidenceScore", "")
                             fv.setdefault("pageNumber", "")
                             fv.setdefault("sectionName", "")
-                            fv.setdefault("documentId", document_id)
 
         # 2) Clean each field's values + stamp documentId
         def _is_real(v):
@@ -551,7 +583,8 @@ async def v2e_consolidate(state: ProcessingState) -> ProcessingState:
                     fv.setdefault("confidenceScore", "")
                     fv.setdefault("pageNumber", "")
                     fv.setdefault("sectionName", "")
-                    fv.setdefault("documentId", document_id)
+                    # Always force the correct documentId — never trust the LLM's value
+                    fv["documentId"] = document_id
             else:
                 joined_parts = [
                     str(v.get("retrievedValue", "")).strip()

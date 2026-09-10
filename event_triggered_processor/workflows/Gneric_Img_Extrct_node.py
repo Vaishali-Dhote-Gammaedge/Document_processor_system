@@ -13,8 +13,8 @@ import json
 import time
 import io
 import base64
-import asyncio
 import os
+import asyncio
 import boto3
 import re
 import traceback
@@ -28,11 +28,11 @@ from azure.ai.documentintelligence.models import AnalyzeDocumentRequest, Documen
 from azure.identity import DefaultAzureCredential, ClientSecretCredential
 from prompts.field_mapping import get_extraction_type, get_aliases
 from models.input_schema import FieldDefinition
-from prompts.grid_prompt import ImageToLLM_GRID_PROMPT
+from prompts.grid_prompt import ImageToLLM_GRID_PROMPT, ImageToLLM_GRID_PROMPT_SIMPLE
 from prompts.system_prompts import ImageToLLM_System_Prompt
 
 
-# ✅ CHANGED: Import ProcessingState from state.py
+# CHANGED: Import ProcessingState from state.py
 from workflows.state import ProcessingState
 
 from services.azure_extractor import AzureDocumentIntelligenceOCR
@@ -55,7 +55,6 @@ AZURE_DOCUMENT_INTELLIGENCE_ENDPOINT = os.environ.get(
 SAVE_MASKED_IMAGE_VERSION2 = os.environ.get('SAVE_MASKED_IMAGE_VERSION2', 'true').lower() == 'true'
 # Max pages sent to the LLM as images (version 2)
 MAX_PAGES_PER_LLM = int(os.environ.get('MAX_PAGES_PER_LLM', '5'))
-
 dynamodb_helper = DynamoDBHelper(region_name=AWS_REGION)
 s3_helper = S3Helper(region_name=AWS_REGION)
 
@@ -173,7 +172,19 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
                     if pil_image is None:
                         logger.warning("[node1_ocr_extraction] No PIL image for page %d — skipping", page_number, extra={"document_id": document_id})
                         continue
-
+                    # Use angle already detected by Azure DI in the OCR call (no extra API call)
+                    detected_angle = float(az_page_data.get("angle", 0) or 0)
+                    min_angle_threshold = float(os.getenv("MIN_AZURE_ANGLE_THRESHOLD", "0.5"))
+                    if abs(detected_angle) >= min_angle_threshold:
+                        pil_image = pil_image.rotate(-detected_angle, expand=True, fillcolor=(255, 255, 255))
+                        angle_meta = {"angle_corrected": True, "detected_angle": detected_angle}
+                    else:
+                        angle_meta = {"angle_corrected": False, "detected_angle": detected_angle}
+                    logger.info("[node1_ocr_extraction] Angle correction applied", extra={
+                        "document_id": document_id,
+                        "page_number": page_number,
+                        **angle_meta
+                    })
                     # Quality-gate enhancement (geometry-preserving — polygons still valid)
                     processed_image, quality_meta = quality_gate_enhance_image(
                         image=pil_image,
@@ -227,8 +238,18 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
                         "error": str(e)
                     }, exc_info=True)
                     raise
-                
-
+                 # ← ANGLE CORRECTION 
+                page_images[0]["image"], angle_meta = await _correct_image_orientation_via_azure(
+                    image=page_images[0]["image"],
+                    document_id=document_id,
+                    azure_ocr=azure_ocr,
+                    page_number=1
+                )
+                logger.info("[node1_ocr_extraction] Angle correction applied", extra={
+                    "document_id": document_id,
+                    "page_number": 1,
+                    **angle_meta
+                })
                 page_data_item, page_image_item, page_text = await _process_single_page_azure(
                     page_images[0], azure_ocr, document_id
                 )
@@ -372,6 +393,12 @@ async def node1_ocr_extraction(state: ProcessingState) -> ProcessingState:
         # ======================================================================
         raw_text = "\n".join(full_text_parts)
         elapsed_ms = (time.time() - start_time) * 1000
+
+        logger.info("=" * 80)
+        logger.info(">>> EXTRACTED OCR OUTPUT <<<")
+        logger.info("=" * 80)
+        logger.info(raw_text)
+        logger.info("=" * 80)
 
         logger.info("[node1_ocr_extraction] OCR extraction completed", extra={
             "document_id": document_id,
@@ -564,37 +591,104 @@ async def node3_pii_polygon_mapping(state: ProcessingState) -> ProcessingState:
                                 "match_type": "word"
                             })
 
-                # Line-level: fuzzy match for multi-word PII
+                # Multi-word PII: try consecutive word-union first (tight box around exact words only)
+                # Guards: words must be CONSECUTIVE in OCR list AND on the same line (y-spread check).
+                # Falls back to line-level, then per-word fallback.
                 else:
-                    for line in page.get("lines", []):
-                        if _text_match(original_value, line.get("content", ""), fuzzy=True):
-                            pii_polygon_map.append({
-                                "token_id": token_id,
-                                "original_value": original_value,
-                                "entity_type": token.category,
-                                "page_number": page_num,
-                                "polygon": line["polygon"],
-                                "content": line["content"],
-                                "match_type": "line"
-                            })
-                    # Fallback: if no line matched, try matching each individual word of
-                    # the PII value (handles OCR layouts where the value spans multiple
-                    # lines or each character box is a separate OCR line/word).
-                    if len(pii_polygon_map) == matched_count_before:
-                        for pii_word in pii_words:
-                            if len(pii_word) <= 1:
-                                continue  # skip single chars to avoid false positives
-                            for word in page.get("words", []):
-                                if _text_match(pii_word, word.get("content", ""), fuzzy=False):
-                                    pii_polygon_map.append({
-                                        "token_id": token_id,
-                                        "original_value": original_value,
-                                        "entity_type": token.category,
-                                        "page_number": page_num,
-                                        "polygon": word["polygon"],
-                                        "content": word["content"],
-                                        "match_type": "word_fallback"
-                                    })
+                    page_words = page.get("words", [])
+                    significant_pii_words = [w for w in pii_words if len(w) > 1]
+
+                    # --- Attempt 1: consecutive word-union ---
+                    word_polygons = []
+                    word_contents = []
+                    if significant_pii_words:
+                        for wi, word in enumerate(page_words):
+                            # Try anchoring the first PII word at position wi
+                            if not _text_match(significant_pii_words[0], word.get("content", ""), fuzzy=False):
+                                continue
+                            # Check remaining PII words appear consecutively after wi
+                            candidate_polygons = [word["polygon"]]
+                            candidate_contents = [word["content"]]
+                            match_all = True
+                            for offset, pii_word in enumerate(significant_pii_words[1:], start=1):
+                                next_wi = wi + offset
+                                if next_wi >= len(page_words):
+                                    match_all = False
+                                    break
+                                next_word = page_words[next_wi]
+                                if not _text_match(pii_word, next_word.get("content", ""), fuzzy=False):
+                                    match_all = False
+                                    break
+                                candidate_polygons.append(next_word["polygon"])
+                                candidate_contents.append(next_word["content"])
+
+                            if not match_all:
+                                continue
+
+                            # Validate all matched words are on approximately the same line
+                            y_centers = [
+                                (min(p[1::2]) + max(p[1::2])) / 2
+                                for p in candidate_polygons
+                            ]
+                            avg_word_height = sum(
+                                max(p[1::2]) - min(p[1::2]) for p in candidate_polygons
+                            ) / len(candidate_polygons)
+                            y_spread = max(y_centers) - min(y_centers)
+
+                            if y_spread <= avg_word_height * 1.5:
+                                # Words consecutive and on same line — accept
+                                word_polygons = candidate_polygons
+                                word_contents = candidate_contents
+                                break  # stop at first valid consecutive match
+
+                    if word_polygons:
+                        # Union all word polygons into one tight bounding box
+                        all_x = [word_polygons[i][j] for i in range(len(word_polygons)) for j in range(0, len(word_polygons[i]), 2)]
+                        all_y = [word_polygons[i][j] for i in range(len(word_polygons)) for j in range(1, len(word_polygons[i]), 2)]
+                        min_x, max_x = min(all_x), max(all_x)
+                        min_y, max_y = min(all_y), max(all_y)
+                        unioned_polygon = [min_x, min_y, max_x, min_y, max_x, max_y, min_x, max_y]
+                        pii_polygon_map.append({
+                            "token_id": token_id,
+                            "original_value": original_value,
+                            "entity_type": token.category,
+                            "page_number": page_num,
+                            "polygon": unioned_polygon,
+                            "content": " ".join(word_contents),
+                            "match_type": "word_union"
+                        })
+                    else:
+                        # --- Attempt 2: line-level fallback (masks full line) ---
+                        line_matched = False
+                        for line in page.get("lines", []):
+                            if _text_match(original_value, line.get("content", ""), fuzzy=True):
+                                pii_polygon_map.append({
+                                    "token_id": token_id,
+                                    "original_value": original_value,
+                                    "entity_type": token.category,
+                                    "page_number": page_num,
+                                    "polygon": line["polygon"],
+                                    "content": line["content"],
+                                    "match_type": "line"
+                                })
+                                line_matched = True
+
+                        # --- Attempt 3: partial word fallback (OCR split across lines) ---
+                        if not line_matched and len(pii_polygon_map) == matched_count_before:
+                            for pii_word in pii_words:
+                                if len(pii_word) <= 1:
+                                    continue
+                                for word in page_words:
+                                    if _text_match(pii_word, word.get("content", ""), fuzzy=False):
+                                        pii_polygon_map.append({
+                                            "token_id": token_id,
+                                            "original_value": original_value,
+                                            "entity_type": token.category,
+                                            "page_number": page_num,
+                                            "polygon": word["polygon"],
+                                            "content": word["content"],
+                                            "match_type": "word_fallback"
+                                        })
 
             # Log any token that found no polygon match at all
             if len(pii_polygon_map) == matched_count_before:
@@ -627,7 +721,7 @@ async def node3_pii_polygon_mapping(state: ProcessingState) -> ProcessingState:
             )
         logger.info(f"  TOTAL: {len(pii_polygon_map)} polygon region(s) to mask")
         logger.info("=" * 80)
-        
+
         logger.info("[node3_pii_polygon_mapping] Polygon mapping completed", extra={
             "num_pii_tokens": len(redaction_result.tokens),
             "num_polygon_mappings": len(pii_polygon_map),
@@ -745,6 +839,7 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
                         box_y1 = min(img_h, int(max(max(ys), text_bbox[3]) + box_pad))
                         draw.rectangle([(box_x0, box_y0), (box_x1, box_y1)], fill="black", outline="black")
                         draw.text((left_x, mid_y), spaced_token, fill="white", font=font, anchor="lm")
+                        
                     except Exception as e:
                         logger.warning(f"[node4_image_masking] Failed to overlay token text: {e}")
                     # --------------------------------------------------------
@@ -770,30 +865,31 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
             jpeg_bytes = buffered.getvalue()
             
             # Calculate size reduction
-            original_buffer = io.BytesIO()
-            masked_image.save(original_buffer, format="PNG")
-            original_size = len(original_buffer.getvalue())
-            compression_ratio = (1 - len(jpeg_bytes) / original_size) * 100
+            # original_buffer = io.BytesIO()
+            # masked_image.save(original_buffer, format="PNG")
+            # original_size = len(original_buffer.getvalue())
+            # compression_ratio = (1 - len(jpeg_bytes) / original_size) * 100
             
             img_base64 = base64.b64encode(jpeg_bytes).decode('utf-8')
             
-            logger.info("[node4_image_masking] Image optimized for LLM", extra={
-                "page_number": page_num,
-                "original_size_kb": round(original_size / 1024, 2),
-                "compressed_size_kb": round(len(jpeg_bytes) / 1024, 2),
-                "compression_ratio_percent": round(compression_ratio, 2),
-                "final_dimensions": save_image.size
-            })
+            # logger.info("[node4_image_masking] Image optimized for LLM", extra={
+            #     "page_number": page_num,
+            #     "original_size_kb": round(original_size / 1024, 2),
+            #     "compressed_size_kb": round(len(jpeg_bytes) / 1024, 2),
+            #     "compression_ratio_percent": round(compression_ratio, 2),
+            #     "final_dimensions": save_image.size
+            # })
 
             # Save masked image to S3 for V2 payloads only (if toggle is enabled)
             version = state.get("version", "")
             job_id = state.get("job_id", "unknown")
             
-            if SAVE_MASKED_IMAGE_VERSION2 and version in ("2", "2e"):
+            if SAVE_MASKED_IMAGE_VERSION2 and version in ("2", "0b","2e"):
                 try:
                     original_pages = state.get("chunk_original_pages")
                     real_page_num = original_pages[page_num - 1] if original_pages and page_num <= len(original_pages) else page_num
                     s3_key_masked = f"masked_images/{job_id}/page-{real_page_num}-masked.jpg"
+                    s3_key_masked = f"masked_images/{job_id}/page-{page_num}-masked.jpg"
                     s3_helper.upload_file(
                         bucket=state.get("s3_bucket"),
                         key=s3_key_masked,
@@ -827,7 +923,7 @@ async def node4_image_masking(state: ProcessingState) -> ProcessingState:
 
         })
 
-        # ✅ Return ProcessingState compatible dict
+        # Return ProcessingState compatible dict
         return {
             **state,
             "masked_images": masked_images,
@@ -891,12 +987,15 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
         })
         # Build Vision LLM prompt
         try:
+            meta_data = state.get("meta_data", False) or False
+            image_prompt_id = "ImageToLLM_prompt_with_metaData" if meta_data else "ImageToLLM_prompt_without_metaData"
+            logger.info("[node5_vision_llm_extraction] metaData=%s → prompt_id=%s", meta_data, image_prompt_id)
             prompt_item = dynamodb_helper.get_item(
                 table_name=PROMPTS_TABLE_NAME,
-                key={"prompt_id": "ImageToLLM_prompt"}
+                key={"prompt_id": image_prompt_id}
             )
             if not prompt_item or "PROMPT" not in prompt_item:
-                error_msg = "ImageToLLM_prompt not found or PROMPT field missing in DynamoDB"
+                error_msg = f"{image_prompt_id} not found or PROMPT field missing in DynamoDB"
                 logger.error("[node5_vision_llm_extraction] %s", error_msg)
                 return {
                     **state,
@@ -929,42 +1028,23 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
             }      
         logger.info("[node5_vision_llm_extraction] Formatting prompt template")
         try:
-            fields_list = ", ".join(f'"{f.get("fieldKey")}"' for f in field_list)
             # Convert field_list dicts to FieldDefinition objects
             field_objects = [FieldDefinition(**field_dict) for field_dict in state["field_list"]]
+            # Send fieldName to LLM (node7 _normalize_to_field_values_list remaps back to fieldKey)
+            fields_list = ", ".join(f'"{field.fieldName}"' for field in field_objects)
 
             field_list_language_code = state.get("fieldListLanguageCode","")
             logger.info("field_list_language_code : %s",field_list_language_code)
             
-            # Prepare field instructions for prompt with extraction type and aliases (like their working code)
+            # Prepare field instructions for prompt — send fieldName only (node7 remaps to fieldKey)
             field_instructions = []
             for field in field_objects:
-            # Determine extraction type from mapping
-                extraction_type = get_extraction_type(field.fieldKey)
-                
-                # Get aliases from mapping
-                aliases = get_aliases(field.fieldKey)
-                
                 # Build instruction string
                 instruction = f"""
-                    FieldKey: "{field.fieldKey}" (reference only — DO NOT use as the JSON output key)
-                    - FieldName: {field.fieldName} (MUST use this exact string as the JSON output key)
-                    - Type: {field.fieldType}
-                    - ExtractionType: {extraction_type}
-                    - Aliases: {", ".join(aliases) if aliases else "N/A"}"""
-                if field.fieldContext:  # ✅ Attribute access
-                    instruction += f"\n- Context: {field.fieldContext}"  # ✅ Attribute access 
-                # if field.get("fieldHelpText"):
-                #     instruction += f'\n- Description: {field["fieldHelpText"]}'
-                # if field.get("additionalPrompt"):
-                #     instruction += f'\n- Search Instructions: {field["additionalPrompt"]}'
-                # if field.get("additionalContext"):
-                #     instruction += f'\n- Context: {field["additionalContext"]}'
-                # context_list = field.get("fieldContextList") or []
-                # if context_list:
-                #     instruction += "\n- Additional Context:"
-                #     for ctx in sorted(context_list, key=lambda x: x.get('order', 0)):
-                #         instruction += f'\n  - {ctx.get("context", "")}'
+                    FieldName: "{field.fieldName}"
+                    - fieldType: {field.fieldType}"""
+                if field.fieldContext:  # Attribute access
+                    instruction += f"\n- fieldContext: {field.fieldContext}"  # Attribute access 
                 field_instructions.append(instruction)
             field_instructions_str = "\n".join(field_instructions)
 
@@ -986,7 +1066,7 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
                     grid_table_definitions += f'  "{grid_key}" ({grid_name})'
                     grid_context = grid.get('gridContext', '')
                     if grid_context:
-                        grid_table_definitions += f" [Context: {grid_context}]"
+                        grid_table_definitions += f" [gridContext: {grid_context}]"
                     grid_fields = grid.get('fieldList', [])
                     if grid_fields:
                         field_keys = [f.get('fieldKey', '') for f in grid_fields]
@@ -996,9 +1076,9 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
                             fn = gf.get('fieldName', fk)
                             ft = gf.get('fieldType', '')
                             fc = gf.get('fieldContext', '')
-                            line = f'  - fieldKey="{fk}" ({fn}, type={ft})'
+                            line = f'  - fieldName="{fn}" (fieldType={ft})'  # fieldKey hidden from LLM; node7 remaps after
                             if fc:
-                                line += f": [Context: {fc}]"
+                                line += f": [fieldContext: {fc}]"
                             grid_table_definitions += line + "\n"
                                                 
                         grid_table_definitions += "\n"
@@ -1007,13 +1087,22 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
                     _gn = _g.get('gridName', _gk)
                     _gfname_map = {f.get('fieldKey', ''): f.get('fieldName', f.get('fieldKey', '')) for f in _g.get('fieldList', [])}
                     _gfkeys = [f.get('fieldKey', '') for f in _g.get('fieldList', [])]
-                    _fields_json = ', '.join(
-                        f'{{"fieldKey": "{fk}", "fieldName": "{_gfname_map.get(fk, fk)}", "fieldValues": [{{"retrievedValue": "cell_value", "confidenceScore": "", "pageNumber": "", "sectionName": ""}}]}}'
-                        for fk in _gfkeys
-                    )
-                    all_grid_examples.append(
-                        f'{{"gridKey": "{_gk}", "gridName": "{_gn}", "documentId": "<document_id>", "pageNumber": "1", "sectionName": "", "confidenceScore": "", "rowList": [{{"order": "1", "pageNumber": "1", "sectionName": "", "confidenceScore": "", "fieldValuesList": [{_fields_json}]}}]}}'
-                    )
+                    if meta_data:
+                        _fields_json = ', '.join(
+                            f'{{"fieldName": "{_gfname_map.get(fk, fk)}", "fieldValues": [{{"retrievedValue": "cell_value", "confidenceScore": "confidence_score", "pageNumber": "page_number", "sectionName": "section_name"}}]}}'
+                            for fk in _gfkeys
+                        )  # fieldKey hidden from LLM; node7 remaps after
+                        all_grid_examples.append(
+                            f'{{"gridKey": "{_gk}", "gridName": "{_gn}", "pageNumber": "1", "sectionName": "section_name", "confidenceScore": "confidence_score", "rowList": [{{"order": "1", "pageNumber": "1", "sectionName": "section_name", "confidenceScore": "confidence_score", "fieldValuesList": [{_fields_json}]}}]}}'
+                        )
+                    else:
+                        _fields_json = ', '.join(
+                            f'{{"fieldName": "{_gfname_map.get(fk, fk)}", "fieldValues": [{{"retrievedValue": "cell_value"}}]}}'
+                            for fk in _gfkeys
+                        )  # fieldKey hidden from LLM; node7 remaps after
+                        all_grid_examples.append(
+                            f'{{"gridKey": "{_gk}", "gridName": "{_gn}", "rowList": [{{"order": "1", "fieldValuesList": [{_fields_json}]}}]}}'
+                        )
 
             # Build token reference list for prompt
             redaction_result = state.get("redaction_result")
@@ -1049,7 +1138,8 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
             if not grid_list or grid_list == []:
                 user_prompt = prompt_template.format(**format_args)
             elif grid_list:
-                grid_prompt = ImageToLLM_GRID_PROMPT.format(**format_args)
+                grid_prompt_template = ImageToLLM_GRID_PROMPT if meta_data else ImageToLLM_GRID_PROMPT_SIMPLE
+                grid_prompt = grid_prompt_template.format(**format_args)
                 user_prompt = f"{prompt_template.format(**format_args)}\n{grid_prompt}"
             logger.info("[node5_vision_llm_extraction] ✅ Prompt formatted successfully", extra={
                 "final_prompt_length": len(user_prompt),
@@ -1093,9 +1183,6 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
             
             logger.debug(f"[node5_vision_llm_extraction] Added image {idx + 1}/{len(masked_image_urls)}")
         
-            
-            logger.debug(f"[node5_vision_llm_extraction] Added image {idx + 1}/{len(masked_image_urls)}")
-        
         messages = [
             {"role": "system", "content": ImageToLLM_System_Prompt},
             {"role": "user", "content": content}
@@ -1131,7 +1218,7 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
         
         if not response_content or response_content.strip() == "":
             raise ValueError("Vision LLM returned empty response")
-
+        
         cleaned_response = response_content.strip()
 
         if cleaned_response.startswith("```"):
@@ -1141,9 +1228,22 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
         try:
             extracted_data = json.loads(cleaned_response)
         except json.JSONDecodeError as e:
-            logger.error(f"[node5_vision_llm_extraction] Failed to parse Vision LLM response: {str(e)}")
-            raise ValueError(f"Vision LLM response is not valid JSON: {str(e)}")
-
+            # LLM sometimes appends extra trailing content after a valid JSON
+            # object/array (e.g. repeated output, stray text). Recover by
+            # decoding only the first valid JSON value and ignoring the rest,
+            # instead of hard-failing the whole chunk.
+            try:
+                extracted_data, end_idx = json.JSONDecoder().raw_decode(cleaned_response)
+                trailing = cleaned_response[end_idx:].strip()
+                logger.warning(
+                    "[node5_vision_llm_extraction] Vision LLM response had trailing extra data "
+                    "after valid JSON — recovered using raw_decode",
+                    extra={"json_error": str(e), "trailing_data_preview": trailing[:300]}
+                )
+            except json.JSONDecodeError:
+                logger.error(f"[node5_vision_llm_extraction] Failed to parse Vision LLM response: {str(e)}")
+                raise ValueError(f"Vision LLM response is not valid JSON: {str(e)}")
+        
         if isinstance(extracted_data, list):
             normalized_data = {}
             for item in extracted_data:
@@ -1160,32 +1260,122 @@ async def node5_vision_llm_extraction(state: ProcessingState) -> ProcessingState
                 f"Vision LLM response must be a JSON object, got {type(extracted_data).__name__}"
             )
 
+        # ── Remap gridValuesList: fieldName → fieldKey ────────────────────────
+        # LLM only sees fieldName (fieldKey hidden in prompt); remap back here so
+        # node6 unredaction and node7 formatting always see correct fieldKey.
+        raw_grid_list = extracted_data.get("gridValuesList", [])
+        if raw_grid_list and isinstance(raw_grid_list, list):
+            input_grid_list = state.get("gridlist", [])
+            grid_field_maps = {}
+            for g in input_grid_list:
+                gk = g.get('gridKey', '')
+                fn_to_fk = {}
+                fk_to_fn = {}
+                for f in g.get('fieldList', []):
+                    fk = f.get('fieldKey', '')
+                    fn = f.get('fieldName', fk)
+                    if fk:
+                        fn_to_fk[fn] = fk
+                        fn_to_fk[fn.casefold()] = fk
+                        fk_to_fn[fk] = fn
+                grid_field_maps[gk] = (fn_to_fk, fk_to_fn)
+            for grid_item in raw_grid_list:
+                gk = grid_item.get('gridKey', '')
+                fn_to_fk, fk_to_fn = grid_field_maps.get(gk, ({}, {}))
+                if not fn_to_fk:
+                    continue
+                for row in grid_item.get('rowList', []):
+                    fvl = row.get('fieldValuesList', [])
+                    for idx, field_item in enumerate(fvl):
+                        raw_key = field_item.get('fieldKey', '') or field_item.get('fieldName', '')
+                        if raw_key in fk_to_fn:
+                            resolved_fk = raw_key
+                            resolved_fn = fk_to_fn[raw_key]
+                        else:
+                            resolved_fk = fn_to_fk.get(raw_key) or fn_to_fk.get(raw_key.casefold(), raw_key)
+                            resolved_fn = fk_to_fn.get(resolved_fk, raw_key)
+                        # Rebuild with correct key order: fieldKey → fieldName → fieldValues → rest
+                        reordered = {"fieldKey": resolved_fk, "fieldName": resolved_fn}
+                        reordered.update({k: v for k, v in field_item.items() if k not in ("fieldKey", "fieldName")})
+                        fvl[idx] = reordered
+            logger.info("[node5_vision_llm_extraction] Grid fieldName→fieldKey remapping applied", extra={
+                "grid_count": len(raw_grid_list)
+            })
+
+        logger.info("[node5_vision_llm_extraction] Vision LLM raw response", extra={
+            "vision_response": vision_response,
+            "response_content_preview": response_content[:300] if isinstance(response_content, str) else str(response_content)[:300],
+            "extracted_data_preview": str(extracted_data)[:300]
+        })
         elapsed_ms = (time.time() - start_time) * 1000
-        
-        # Count non-empty extractions
-        non_empty_fields = len([v for v in extracted_data.values() if v not in ["", "NA", "REDACTED", None]])
-        
+
+        # ── Normalise LLM output shape ────────────────────────────────────────
+        # The LLM may return:
+        #   (a) a list of flat dicts  → [{"fieldKey": "value", ...}]   (merge → flat dict)
+        #   (b) a list of fieldValuesList items → [{"fieldKey":..,"fieldValues":[..]}]
+        #   (c) a dict with fieldValuesList wrapper → {"fieldValuesList": [...]}
+        #   (d) a flat dict → {"fieldKey": "value", ...}
+        # node7 _normalize_to_field_values_list handles (b), (c), (d).
+        # We only need to collapse (a) here so it enters node7 as a flat dict.
+
+        if isinstance(extracted_data, list):
+            # Detect: are the list items proper fieldValuesList entries?
+            is_fvl = any(
+                isinstance(item, dict) and "fieldKey" in item and "fieldValues" in item
+                for item in extracted_data
+            )
+            if is_fvl:
+                # Already proper fieldValuesList — wrap and pass through
+                field_values_list = extracted_data
+            else:
+                # List of flat dicts — merge into one flat dict so node7 normalises it
+                merged: dict = {}
+                for item in extracted_data:
+                    if isinstance(item, dict):
+                        merged.update(item)
+                extracted_data = merged
+                field_values_list = merged  # node7 will convert
+        elif isinstance(extracted_data, dict) and "fieldValuesList" in extracted_data:
+            field_values_list = extracted_data["fieldValuesList"]
+        else:
+            field_values_list = extracted_data  # flat dict or unknown — node7 normalises
+
+        # Count non-empty fields for logging
+        if isinstance(field_values_list, list) and field_values_list and isinstance(field_values_list[0], dict) and "fieldValues" in field_values_list[0]:
+            non_empty_fields = len([
+                item for item in field_values_list
+                if any(str(fv.get("retrievedValue", "")) not in ["", "NA", "REDACTED"]
+                       for fv in item.get("fieldValues", []))
+            ])
+            num_fields = len(field_values_list)
+        elif isinstance(field_values_list, dict):
+            values = [v for k, v in field_values_list.items() if k not in ("confidence_score", "confidenceScore")]
+            non_empty_fields = len([v for v in values if v not in ["", "NA", "REDACTED", None]])
+            num_fields = len(values)
+        else:
+            non_empty_fields = 0
+            num_fields = 0
+
         logger.info("[node5_vision_llm_extraction] Vision LLM extraction completed", extra={
-            "num_fields_extracted": len(extracted_data),
+            "num_fields_extracted": num_fields,
             "non_empty_fields": non_empty_fields,
             "elapsed_ms": elapsed_ms,
             "node_execution_time_seconds": round(elapsed_ms / 1000, 2),
-
         })
-        
+
         # ✅ Return ProcessingState compatible dict
         return {
             **state,
             "extracted_data": extracted_data,
             "vision_llm_response": vision_response,
-            "llm_response": {"fieldValuesList": [extracted_data]},  # For compatibility
+            "llm_response": {"fieldValuesList": field_values_list} if isinstance(field_values_list, list) else {"fieldValuesList": [field_values_list]},
             "status": "data_extracted",
             "node_timings": {
                 **(state.get("node_timings") or {}),
                 "vision_llm_extraction": elapsed_ms
             },
             "messages": (state.get("messages") or []) + [
-                f"Vision LLM extracted {non_empty_fields}/{len(extracted_data)} fields successfully"
+                f"Vision LLM extracted {non_empty_fields}/{num_fields} fields successfully"
             ]
         }
         
@@ -1298,8 +1488,7 @@ async def node7_format_validate(state: ProcessingState) -> ProcessingState:
     """
     Node 7: Format and validate final output for ImageToLLM_prompt extraction.
 
-    Converts unredacted data to extractedData format with image URLs and OCR text
-    required by compile_job_results.
+    Converts unredacted data to final fieldValuesList format.
 
     Args:
         state: Current ProcessingState with unredacted_data
@@ -1318,32 +1507,7 @@ async def node7_format_validate(state: ProcessingState) -> ProcessingState:
         unredacted_data = state.get("unredacted_data", {})
         node_timings = state.get("node_timings", {})
         total_time_ms = sum(node_timings.values())
-        masked_image_urls = state.get("masked_image_urls", [])
-        page_images = []
-        page_images_data = state.get("page_images", [])
-        request_identifier = state.get("request_identifier", "")
         document_context = state.get("document_context", "")
-        message_type_version = state.get("messageTypeVersion", "1.0")
-        extraction_type = "image"
-
-        # Convert page images to base64 or use URLs
-        for idx, page_info in enumerate(page_images_data):
-            try:
-                if "image" in page_info and page_info["image"]:
-                    buffered = io.BytesIO()
-                    page_info["image"].save(buffered, format="PNG")
-                    img_base64 = base64.b64encode(buffered.getvalue()).decode('utf-8')
-                    page_images.append(f"data:image/png;base64,{img_base64}")
-                elif "url" in page_info:
-                    page_images.append(page_info["url"])
-                else:
-                    logger.warning(f"[node7_format_validate] Page {idx} has no image or URL", extra={
-                        "page_index": idx
-                    })
-            except Exception as img_error:
-                logger.error(f"[node7_format_validate] Failed to process page {idx} image: {img_error}", extra={
-                    "page_index": idx
-                })
 
         # Separate gridValuesList from regular field data (present when gridList was in the request)
         grid_values_list = unredacted_data.get("gridValuesList", []) if isinstance(unredacted_data, dict) else []
@@ -1362,6 +1526,58 @@ async def node7_format_validate(state: ProcessingState) -> ProcessingState:
                 extra={"num_fields": len(extracted_fields["fieldValuesList"])}
             )
             extracted_fields = extracted_fields["fieldValuesList"]
+
+        field_list = state.get("field_list", []) or []
+        document_id = state.get("document_id", "")
+        meta_data = state.get("meta_data", False) or False
+
+        # Build fieldName → fieldKey map for remapping when metaData=True
+        # casefold keys so lookup is case-insensitive (matches LLM casing variations)
+        field_name_to_key = {
+            f.get("fieldName", "").casefold(): f.get("fieldKey", "")
+            for f in field_list
+            if f.get("fieldName") and f.get("fieldKey")
+        }
+        # Also keep original fieldName for preserving correct casing in fieldName field
+        field_name_canonical = {
+            f.get("fieldName", "").casefold(): f.get("fieldName", "")
+            for f in field_list
+            if f.get("fieldName")
+        }
+
+        def _is_canonical_fvl(items):
+            """True when every item already has fieldValues (canonical shape)."""
+            return (
+                isinstance(items, list)
+                and bool(items)
+                and all(isinstance(i, dict) and "fieldValues" in i for i in items)
+            )
+
+        if meta_data and _is_canonical_fvl(extracted_fields):
+            # LLM returned fieldName only — remap to add fieldKey (case-insensitive lookup)
+            for item in extracted_fields:
+                if "fieldKey" not in item or not item["fieldKey"]:
+                    fn = item.get("fieldName", "")
+                    matched_key = field_name_to_key.get(fn.casefold(), fn)
+                    item["fieldKey"] = matched_key
+                    # Normalise fieldName to canonical casing from payload
+                    item["fieldName"] = field_name_canonical.get(fn.casefold(), fn)
+            field_values_list = extracted_fields
+            logger.info(
+                "[node7_format_validate] metaData=True — remapped fieldName→fieldKey in fieldValuesList",
+                extra={"field_count": len(field_values_list)}
+            )
+        else:
+            field_values_list = _normalize_to_field_values_list(
+                extracted_fields=extracted_fields,
+                field_list=field_list,
+                document_id=document_id
+            )
+            logger.info(
+                "[node7_format_validate] Normalized fieldValuesList",
+                extra={"field_count": len(field_values_list)}
+            )
+
         logger.info(
             "[node7_format_validate] gridValuesList from unredacted data",
             extra={"grid_count": len(grid_values_list)}
@@ -1381,20 +1597,22 @@ async def node7_format_validate(state: ProcessingState) -> ProcessingState:
                         logger.info("[node7_format_validate] GridKey '%s': %d rows extracted", gk, total_rows)
 
         # Inject gridName and fix documentIds from input (LLM often generates random UUIDs)
-        document_id = state.get("document_id", "")
         if grid_values_list:
             input_grid_list = state.get("gridlist", [])
             grid_name_map = {g.get('gridKey', ''): g.get('gridName', g.get('gridKey', '')) for g in input_grid_list}
             for grid_item in grid_values_list:
                 gk = grid_item.get('gridKey', '')
-                # Fix documentId at the grid level
-                grid_item["documentId"] = document_id
-                if gk in grid_name_map:
-                    # Insert gridName right after gridKey
-                    updated_item = {"gridKey": gk, "gridName": grid_name_map[gk]}
-                    updated_item.update({k: v for k, v in grid_item.items() if k not in ("gridKey", "gridName")})
-                    grid_item.clear()
-                    grid_item.update(updated_item)
+                gn = grid_name_map.get(gk, grid_item.get('gridName', gk))
+                # Rebuild dict so documentId appears right after gridKey/gridName
+                # (not appended at the end) — set it here BEFORE reordering, since
+                # adding it after the reorder would just re-append it last again.
+                updated_item = {"gridKey": gk, "gridName": gn, "documentId": document_id}
+                updated_item.update({
+                    k: v for k, v in grid_item.items()
+                    if k not in ("gridKey", "gridName", "documentId")
+                })
+                grid_item.clear()
+                grid_item.update(updated_item)
                 # Fix documentId in every fieldValue of every row
                 for row in grid_item.get("rowList", []):
                     for field_item in row.get("fieldValuesList", []):
@@ -1408,15 +1626,16 @@ async def node7_format_validate(state: ProcessingState) -> ProcessingState:
             "bu":state.get("bu",""),
             "version":state.get("version",""),
             "status": "success",
-            "extractedData": extracted_fields,
+            "fieldValuesList": field_values_list,
         }
         if grid_values_list:
             final_response["gridValuesList"] = grid_values_list
 
         elapsed_ms = (time.time() - start_time) * 1000
 
-        logger.info("[node7_format_validate] Final response", extra={
-            "final_response": final_response,
+        logger.info("[node7_format_validate] Final response ready", extra={
+            "fields_count": len(field_values_list),
+            "grids_count": len(grid_values_list) if grid_values_list else 0,
             "node_execution_time_ms": elapsed_ms,
             "node_execution_time_seconds": round(elapsed_ms / 1000, 2)
         })
@@ -1444,6 +1663,113 @@ async def node7_format_validate(state: ProcessingState) -> ProcessingState:
             "status": "error"
         }
 
+
+def _normalize_to_field_values_list(
+    extracted_fields: Any,
+    field_list: List[Dict[str, Any]],
+    document_id: str
+) -> List[Dict[str, Any]]:
+    """
+    Normalize mixed LLM extraction payloads into fieldValuesList format.
+
+    Supported input shapes:
+    - dict: {"FieldKeyOrName": "value"} or value object
+    - list: already in fieldValuesList-like format
+    """
+    key_to_name: Dict[str, str] = {}
+    name_to_key: Dict[str, str] = {}
+
+    for field in field_list:
+        if not isinstance(field, dict):
+            continue
+        field_key = (field.get("fieldKey") or "").strip()
+        field_name = (field.get("fieldName") or field_key).strip()
+        if not field_key:
+            continue
+        key_to_name[field_key] = field_name
+        name_to_key[field_name.casefold()] = field_key
+
+    def _resolve_field_identity(raw_key: str) -> Tuple[str, str]:
+        raw_key = (raw_key or "").strip()
+        if not raw_key:
+            return "", ""
+        if raw_key in key_to_name:
+            return raw_key, key_to_name[raw_key]
+        mapped_key = name_to_key.get(raw_key.casefold())
+        if mapped_key:
+            return mapped_key, key_to_name.get(mapped_key, raw_key)
+        return raw_key, key_to_name.get(raw_key, raw_key)
+
+    def _clean(val: Any) -> str:
+        """Replace newlines/tabs with a space and strip surrounding whitespace."""
+        if val is None:
+            return "NA"
+        s = str(val).replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        return " ".join(s.split())  # collapse multiple spaces
+
+    def _build_field_value(raw_val: Any) -> Dict[str, Any]:
+        if isinstance(raw_val, dict):
+            retrieved_value = raw_val.get("retrievedValue", raw_val.get("value", raw_val.get("text", "NA")))
+            return {
+                "documentId": str(raw_val.get("documentId") or document_id or ""),
+                "retrievedValue": _clean(retrieved_value),
+            }
+
+        return {
+            "documentId": str(document_id or ""),
+            "retrievedValue": _clean(raw_val),
+        }
+
+    if isinstance(extracted_fields, list):
+        normalized_list: List[Dict[str, Any]] = []
+        for item in extracted_fields:
+            if not isinstance(item, dict):
+                continue
+
+            raw_key = item.get("fieldKey") or item.get("fieldName") or ""
+            field_key, mapped_name = _resolve_field_identity(raw_key)
+            if not field_key:
+                continue
+
+            field_name = item.get("fieldName") or mapped_name or field_key
+            raw_values = item.get("fieldValues")
+
+            if isinstance(raw_values, list) and raw_values:
+                field_values = [_build_field_value(v) for v in raw_values]
+            elif raw_values is not None:
+                field_values = [_build_field_value(raw_values)]
+            else:
+                fallback_value = item.get("retrievedValue", "NA")
+                field_values = [_build_field_value(fallback_value)]
+
+            normalized_list.append(
+                {
+                    "fieldKey": field_key,
+                    "fieldName": str(field_name),
+                    "fieldValues": field_values,
+                }
+            )
+        return normalized_list
+
+    if isinstance(extracted_fields, dict):
+        normalized_list = []
+        for raw_key, raw_val in extracted_fields.items():
+            if raw_key in ["confidence_score", "confidenceScore"]:
+                continue
+            field_key, field_name = _resolve_field_identity(str(raw_key))
+            if not field_key:
+                continue
+            normalized_list.append(
+                {
+                    "fieldKey": field_key,
+                    "fieldName": field_name,
+                    "fieldValues": [_build_field_value(raw_val)],
+                }
+            )
+        return normalized_list
+
+    return []
+
 async def node8_export_to_excel_node_default(state: Dict[str, Any]) -> Dict[str, Any]:
     """
     Node 8: Export extracted fields to Excel (default implementation).
@@ -1457,6 +1783,21 @@ async def node8_export_to_excel_node_default(state: Dict[str, Any]) -> Dict[str,
     """
     start_time = time.time()
     logger.info("[export_to_excel_node_default] Starting Excel export")
+
+    # Only generate Excel when the caller explicitly requested it via outputFormat.
+    output_format = (state.get("outputFormat") or "").lower()
+    if output_format != "excel":
+        logger.info(
+            "[export_to_excel_node_default] Skipping Excel export — outputFormat is '%s', not 'excel'",
+            output_format
+        )
+        return {
+            "status": "success",
+            "node_timings": {
+                **(state.get("node_timings") or {}),
+                "export_to_excel": 0
+            }
+        }
 
     try:
         from services.excel_exporter import extract_data_from_default_flow
@@ -1525,7 +1866,7 @@ async def node8_export_to_excel_node_default(state: Dict[str, Any]) -> Dict[str,
 
         # Step 4: Write all sheets to Excel
         output_buffer = io.BytesIO()
-        with pd.ExcelWriter(output_buffer, engine='xlsxwriter') as writer:
+        with pd.ExcelWriter(output_buffer, engine='openpyxl') as writer:
             for sheet_name, df in sorted_sheets.items():
                 
                 # Reorder columns: documentId first
@@ -1810,7 +2151,7 @@ async def _process_single_page_textract(
     }
     page_image_item = {"page_number": page_number, "image": image}
     return page_data_item, page_image_item, text_lines
-    
+
 
 async def _correct_image_orientation_via_azure(
     image: Image.Image,
@@ -1874,8 +2215,11 @@ def _load_page_images(file_bytes: bytes, num_pages: int) -> List[Dict[str, Any]]
         "file_size_bytes": len(file_bytes),
         "expected_pages": num_pages
     })
-    logger.info(f"[_load_page_images] Will load up to {num_pages} pages from the document")
-    
+    if num_pages > 3:
+        logger.info(f"total pages is {num_pages} but only 3 pages can be analyzed")
+    else:
+        logger.info("Pdf has been uploaded and converted to Image max 3 pages allowed")
+
     try:
         # Try PDF with fitz
         doc = fitz.open(stream=file_bytes, filetype="pdf")

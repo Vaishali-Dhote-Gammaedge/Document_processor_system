@@ -410,11 +410,10 @@ Allowed values and behavior:
             validation_prompt = basic_validation_prompt
         
         logger.info("[validate_classification_llm_node] Validation prompt prepared", extra={
-            "prompt_length": len(validation_prompt)
-        })
-        logger.info("[validate_classification_llm_node] Validation prompt content", extra={
+            "prompt_length": len(validation_prompt),
             "validation_prompt": validation_prompt
         })
+        
         llm_response = await llm_service.chat_completion(
             messages=[
                 {

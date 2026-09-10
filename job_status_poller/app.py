@@ -40,6 +40,7 @@ AUDIT_LOG_TABLE = os.environ.get('AUDIT_LOG_TABLE')
 S3_BUCKET_NAME = os.environ['S3_BUCKET_NAME']
 
 FILE_PENDING_TIMEOUT_SECONDS = 15
+MAX_RESPONSE_BYTES = int(os.environ.get('MAX_RESPONSE_BYTES', 5 * 1024 * 1024))
 # Internal ALB DNS — used to build download URLs instead of presigned S3 URLs (blocked by SCP)
 # Example: "internal-olympus-alb-123456.eu-west-3.elb.amazonaws.com"
 INTERNAL_ALB_DNS = os.environ.get('INTERNAL_ALB_DNS')
@@ -49,6 +50,14 @@ API_GATEWAY_URL = os.environ.get('API_GATEWAY_URL')
 
 # DynamoDB Table
 job_table = dynamodb.Table(JOB_TABLE_NAME)
+
+CORS_HEADERS = {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key',
+    'Access-Control-Max-Age': '86400',
+}
 
 
 def is_file_in_s3(bucket: str, s3_key: str) -> bool:
@@ -286,18 +295,17 @@ def handle_download_request(job_id: str) -> Dict[str, Any]:
             'isBase64Encoded': False
         }
 
-    # 2. Derive the output Excel S3 key from final_result (same logic as get_job_status)
+    # 2. Derive the output Excel S3 key
+    # For payslip jobs: final_result is an s3:// URL → swap final_result.json → final_output.xlsx
+    # For other jobs (v2, v1, v6): final_result is a JSON string in DynamoDB → construct key directly
     final_result_value = job.get('final_result')
-    if not final_result_value or not isinstance(final_result_value, str) or not final_result_value.startswith('s3://'):
-        return {
-            'statusCode': 404,
-            'headers': {'Content-Type': 'application/json'},
-            'body': json.dumps({'error': 'Output file not available for this job'}),
-            'isBase64Encoded': False
-        }
-
-    bucket, key = parse_s3_url(final_result_value)
-    key = key.replace('final_result.json', 'final_output.xlsx')
+    if final_result_value and isinstance(final_result_value, str) and final_result_value.startswith('s3://'):
+        bucket, key = parse_s3_url(final_result_value)
+        key = key.replace('final_result.json', 'final_output.xlsx')
+    else:
+        # Non-payslip jobs: Excel is always at outputs/{job_id}/final_output.xlsx
+        bucket = S3_BUCKET_NAME
+        key = f"outputs/{job_id}/final_output.xlsx"
 
     # 3. Fetch from S3 via IAM role — no presigned URL
     logger.info("Fetching output file from S3 via IAM role", extra={"bucket": bucket, "key": key, "job_id": job_id})
@@ -369,6 +377,26 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
         }
     }
     """
+    # ============================================================
+    # Handle CORS Preflight (OPTIONS) — must respond before auth
+    # ============================================================
+    if event.get('httpMethod') == 'OPTIONS' or event.get('requestContext', {}).get('http', {}).get('method') == 'OPTIONS':
+        return {
+            'statusCode': 200,
+            'headers': CORS_HEADERS,
+            'body': ''
+        }
+
+    # ============================================================
+    # Handle CORS Preflight (OPTIONS) — must respond before auth
+    # ============================================================
+    if event.get('httpMethod') == 'OPTIONS' or event.get('requestContext', {}).get('http', {}).get('method') == 'OPTIONS':
+        return {
+            'statusCode': 200,
+            'headers': CORS_HEADERS,
+            'body': ''
+        }
+
     try:
         # ============================================================
         # STEP 0: Fetching API Key
@@ -395,10 +423,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
             write_audit_log(event,None, "UNAUTHORIZED", auth_error)
             return {
                 'statusCode': 403,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'Unauthorized',
                     'message': auth_error
@@ -439,10 +464,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
 
             return {
                 'statusCode': 400,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'Missing job_id in path parameters'
                 })
@@ -461,10 +483,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
             write_audit_log(event, job_id, "FAILED", "Job Data is None")
             return {
                 'statusCode': 404,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'Job not found',
                     'job_id': job_id
@@ -498,10 +517,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
                             metrics.add_metric(name="FileMissingAfterTimeout", unit=MetricUnit.Count, value=1)
                             return {
                                 'statusCode': 422,
-                                'headers': {
-                                    'Content-Type': 'application/json',
-                                    'Access-Control-Allow-Origin': '*'
-                                },
+                                'headers': CORS_HEADERS,
                                 'body': json.dumps({
                                     'job_id': job_id,
                                     'status': 'BLOCKED',
@@ -513,10 +529,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
 
             return {
                 'statusCode': 200,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'Job not completed yet',
                     'status': job_data['status'],
@@ -540,25 +553,48 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
         logger.info("download_url : %s",job_data.get('download_url'))
         logger.info("output format : %s",output_format)
         logger.info("version : %s",version)
-        if job_data.get('download_url') and output_format == 'excel' and version in ['1','2','3','6']:
-            final_result["download_url"] = job_data.get('download_url')
-            return {
-                'statusCode': 200,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
-                'body': json.dumps(final_result, default=str)
-            }
-        else:
-            return {
-                'statusCode': 200,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
-                'body': json.dumps(final_result, default=str)
-            }
+        if (
+            job_data.get('download_url')
+            and output_format == 'excel'
+            and version in ['1', '2', '2e', '3', '6']
+        ):
+            download_url = job_data.get('download_url')
+            if isinstance(final_result, dict):
+                final_result["download_url"] = download_url
+            elif isinstance(final_result, list):
+                for item in final_result:
+                    if isinstance(item, dict):
+                        item["download_url"] = download_url
+
+        body = json.dumps(final_result, default=str)
+        body_size = len(body.encode('utf-8'))
+        logger.info("Response payload size", extra={
+            "job_id": job_id,
+            "response_size_bytes": body_size,
+            "response_size_mb": round(body_size / (1024 * 1024), 2),
+        })
+
+        if str(version) == '3' and body_size > MAX_RESPONSE_BYTES:
+            logger.warning("Response too large to inline — returning download_url only", extra={
+                "job_id": job_id,
+                "response_size_bytes": body_size,
+                "response_size_mb": round(body_size / (1024 * 1024), 2),
+            })
+            metrics.add_metric(name="ResultTooLargeToInline", unit=MetricUnit.Count, value=1)
+            download_url = job_data.get('download_url') or build_alb_download_url(job_id)
+            body = json.dumps({
+                'job_id': job_id,
+                'status': job_data['status'],
+                'result_too_large': True,
+                'message': 'Result too large to return. Use download_url to get the Excel.',
+                'download_url': download_url
+            }, default=str)
+
+        return {
+            'statusCode': 200,
+            'headers': CORS_HEADERS,
+            'body': body
+        }
         
     except Exception as e:
         logger.exception("Unexpected error processing request")
@@ -566,10 +602,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
         write_audit_log(event, job_id, "FAILED", "Unexpected Error")
         return {
             'statusCode': 500,
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*'
-            },
+            'headers': CORS_HEADERS,
             'body': json.dumps({
                 'error': 'Internal server error',
                 'message': str(e)

@@ -17,6 +17,7 @@ Features:
 """
 
 import os
+import io
 import json
 import asyncio
 import urllib.parse
@@ -32,7 +33,12 @@ from aws_lambda_powertools.utilities.typing import LambdaContext
 # Our services
 from models import ProcessingRequest
 from utils import S3Helper, DynamoDBHelper
-from workflows import get_processing_graph 
+from workflows import get_processing_graph
+from workflows.global_payslip_nodes import generate_excel_for_merged_chunks
+from utils.chunking_utils import (
+    get_page_count, should_chunk_document, create_chunk_plan,
+    detect_employee_boundaries, build_chunk_info, CHUNK_THRESHOLD,
+)
 # from audit_service import write_audit_log
 import traceback
 
@@ -53,6 +59,43 @@ from services.secrets_service import load_secrets_from_aws
 
 # Global cache for secrets (loaded once per Lambda container)
 _secrets_cache = None
+
+# ============================================================
+# LAMBDA INIT DIAGNOSTIC LOGGING
+# Runs once per container — logs every critical module import
+# and package version so CloudWatch shows exactly what loaded
+# and what version, making init/runtime crashes easy to trace.
+# ============================================================
+def _log_init_diagnostics():
+    import importlib.metadata
+    import sys
+    import platform
+
+    _PACKAGES = [
+        "pymupdf", "pymupdf4llm", "azure-identity",
+        "azure-ai-documentintelligence", "azure-ai-textanalytics",
+        "openai", "pdfplumber", "langgraph", "aws-lambda-powertools",
+        "boto3", "httpx", "aiohttp", "pydantic",
+    ]
+
+    versions = {}
+    for pkg in _PACKAGES:
+        try:
+            versions[pkg] = importlib.metadata.version(pkg)
+        except Exception:
+            versions[pkg] = "NOT FOUND"
+
+    logger.info("LAMBDA_INIT_DIAGNOSTICS — package versions", extra={
+        "python_version": sys.version,
+        "platform": platform.platform(),
+        "packages": versions,
+    })
+
+try:
+    _log_init_diagnostics()
+except Exception as _diag_exc:
+    logger.warning(f"LAMBDA_INIT_DIAGNOSTICS failed: {_diag_exc}")
+# ============================================================
 
 # AWS Helpers
 s3_helper = S3Helper(region_name=AWS_REGION)
@@ -401,7 +444,7 @@ def check_and_finalize_job(job_id: str) -> None:
             job_status = 'COMPLETED'  # Even partial success = COMPLETED
         
         # Update job status atomically (race-safe)
-        update_job_status_atomic(job_id, job_status, final_result)
+        update_job_status_atomic(job_id, job_status, final_result, version=input_schema.get('version', ''))
         
         logger.info("Job finalized successfully", extra={
             "job_id": job_id,
@@ -434,12 +477,46 @@ def _group_grids_by_document(flat_grids: list) -> list:
         doc_map[doc_id].append(grid_item)
     return [{"documentId": doc_id, "gridValues": doc_map[doc_id]} for doc_id in doc_order]
 
+
+def _ensure_grid_document_ids(grid_values_list: list, fallback_document_id: str) -> list:
+    """
+    Safety net: force-fill documentId on every grid (and each row's fieldValues,
+    when present) whenever it is missing/empty, using the resolved document_id
+    for this file. Mirrors the same fallback already applied to fieldValuesList
+    (`field_value.get("documentId") or resolve_document_id(filename)`).
+
+    This protects against any pipeline version whose node code fails to stamp
+    (or incorrectly clears) documentId before the result reaches app.py.
+    """
+    if not fallback_document_id:
+        return grid_values_list
+    for grid_item in grid_values_list or []:
+        if not isinstance(grid_item, dict):
+            continue
+        if not grid_item.get("documentId"):
+            grid_item["documentId"] = fallback_document_id
+        for row in grid_item.get("rowList", []) or []:
+            if not isinstance(row, dict):
+                continue
+            for field_item in row.get("fieldValuesList", []) or []:
+                if not isinstance(field_item, dict):
+                    continue
+                for fv in field_item.get("fieldValues", []) or []:
+                    if isinstance(fv, dict) and not fv.get("documentId"):
+                        fv["documentId"] = fallback_document_id
+    return grid_values_list
+
 @tracer.capture_method
 def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
     """
     Compile final results from all file results into aggregated structure.
 
     Routes processing based on 'version' parameter from input_schema:
+    - Version 0: Unified pipeline — text extract, redact, auto-classify doc type (intent/LLM),
+                 fetch schema from DynamoDB by doc_type, extract fields, unredact, format.
+    - Version 0b: Image vision + Auto-classification pipeline — OCR, PII redact,
+                  polygon mapping, image masking, auto-classify doc type (intent/LLM),
+                  schema-driven vision LLM extraction, unredact, format.
     - Version 1: rawTextToLLM (text extraction with redaction) - WITH confidence scores
     - Version 2: imageToLLM (image-based extraction) - WITH confidence scores
     - Version 3: Payslip Brazil (grid-based extraction, stored in S3) - NO confidence scores
@@ -484,6 +561,7 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
     # Extract bu and version from input_schema
     bu = input_schema.get('bu', '')
     version = input_schema.get('version', '1')
+    meta_data = input_schema.get('metaData', False) or False
 
     logger.info(f"[compile_job_results] Extracted parameters:", extra={
         "bu": bu,
@@ -780,14 +858,21 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
                             if not isinstance(field_value, dict):
                                 continue
 
-                            normalized_field_value = {
-                                "documentId": field_value.get("documentId") or resolve_document_id(filename),
-                                "retrievedValue": field_value.get("retrievedValue", "NA"),
-                                "pageNumber": str(field_value.get("pageNumber", "")) if field_value.get("pageNumber") is not None else "",
-                                "sectionName": str(field_value.get("sectionName", "")) if field_value.get("sectionName") is not None else ""
-                            }
+                            if meta_data:
+                                # Pass through all fields the LLM returned (pageNumber, sectionName, confidenceScore)
+                                normalized_field_value = {
+                                    **field_value,
+                                    "documentId": field_value.get("documentId") or resolve_document_id(filename),
+                                }
+                            else:
+                                normalized_field_value = {
+                                    "documentId": field_value.get("documentId") or resolve_document_id(filename),
+                                    "retrievedValue": field_value.get("retrievedValue", "NA"),
+                                    "pageNumber": str(field_value.get("pageNumber", "")) if field_value.get("pageNumber") is not None else "",
+                                    "sectionName": str(field_value.get("sectionName", "")) if field_value.get("sectionName") is not None else ""
+                                }
 
-                            if version in ["1", "2", "4", "5"]:
+                            if not meta_data and version in ["1", "2", "4", "5"]:
                                 confidence_score = field_value.get("confidenceScore", "")
                                 if isinstance(confidence_score, (int, float, Decimal)):
                                     confidence_score = f"{float(confidence_score):.2f}"
@@ -819,7 +904,7 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
                     "field_value_list": field_values,
                 }
                 if "gridValuesList" in result and result["gridValuesList"]:
-                    doc["gridValuesList"] = result["gridValuesList"]
+                    doc["gridValuesList"] = _ensure_grid_document_ids(result["gridValuesList"], document_id)
                 document_list.append(doc)
 
                 logger.info(f"[compile_job_results] Added document to list: {document_id}")
@@ -944,11 +1029,12 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
             )
             
             # ✅ Build document result object for pivoting
+            resolved_doc_id = resolve_document_id(filename)
             doc_result = {
-                "documentId": resolve_document_id(filename),
+                "documentId": resolved_doc_id,
                 "extractedFields": extracted_data,
                 "sectionName": result.get("sectionName", ""),
-                "gridValuesList": result.get("gridValuesList", [])
+                "gridValuesList": _ensure_grid_document_ids(result.get("gridValuesList", []), resolved_doc_id)
             }
 
             results.append(doc_result)
@@ -1006,7 +1092,18 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
                         "fieldValues": []
                     }
                 # Add all fieldValues from this document
-                field_map[field_key]["fieldValues"].extend(field_values)
+                # When metaData=True keep all LLM fields; otherwise keep only documentId + retrievedValue
+                if meta_data:
+                    cleaned_field_values = [
+                        fv for fv in field_values if isinstance(fv, dict)
+                    ]
+                else:
+                    cleaned_field_values = [
+                        {"documentId": fv.get("documentId", ""), "retrievedValue": fv.get("retrievedValue", "NA")}
+                        for fv in field_values
+                        if isinstance(fv, dict)
+                    ]
+                field_map[field_key]["fieldValues"].extend(cleaned_field_values)
         except json.JSONDecodeError as e:
             logger.error("Failed to parse result_json", extra={
                 "job_id": job_id,
@@ -1140,11 +1237,48 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
     # ROUTE BASED ON VERSION - Return appropriate response structure
     # ========================================================================
     logger.info(f"[compile_job_results] Routing to version-specific handler: version={version}")
-    
+    # ========================================================================
+    # VERSION 0: Unified pipeline (classify + schema-driven extraction)
+    #            Produces fieldValuesList just like version 1.
+    # ========================================================================
+    if version == "0":
+        logger.info(f"[compile_job_results] VERSION 0: Unified classify+extract pipeline")
+
+        # Collect resolved_document_type per file
+        resolved_doc_types = {}
+        for file_data in files:
+            fname = file_data.get('filename', '')
+            rj = file_data.get('result_json')
+            if not rj:
+                continue
+            try:
+                r = json.loads(rj) if isinstance(rj, str) and not rj.startswith('s3://') else {}
+                if r.get('resolved_document_type'):
+                    resolved_doc_types[fname] = r['resolved_document_type']
+            except Exception:
+                pass
+
+        compiled_result = {
+            "bu": bu,
+            "version": version,
+            "status": overall_status,
+            "fieldValuesList": final_field_values_list,
+            "document_type": resolved_doc_types,
+        }
+        if all_grid_values:
+            compiled_result["gridValuesList"] = _group_grids_by_document(all_grid_values)
+        logger.info(f"[compile_job_results] Compiled VERSION 0 result", extra={
+            "job_id": job_id,
+            "bu": bu,
+            "fields_count": len(final_field_values_list),
+            "status": overall_status,
+            "resolved_doc_types": resolved_doc_types
+        })
+        return compiled_result
     # ========================================================================
     # VERSION 1: rawTextToLLM - ONLY fieldValuesList (WITH confidence scores)
     # ========================================================================
-    if version == "1":
+    elif version == "1":
         logger.info(f"[compile_job_results]  VERSION 1: rawTextToLLM (text extraction)")
         
         compiled_result = {
@@ -1198,7 +1332,7 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
             f"[compile_job_results] ⚠️ VERSION 3: Payslip Brazil - This should store in S3, not aggregate!",
             extra={
                 "job_id": job_id,
-                "message": "Payslip workflow should not reach compile_job_results - results should be in S3"
+                "note": "Payslip workflow should not reach compile_job_results - results should be in S3"
             }
         )
         
@@ -1386,7 +1520,6 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
         })
         logger.info(f"[compile_job_results] Final result: {compiled_result}")
         return compiled_result
-    
     # ========================================================================
     # VERSION 2e: Large-PDF ImageToLLM - same output shape as version 2
     # ========================================================================
@@ -1410,7 +1543,6 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
         })
         logger.info(f"[compile_job_results] Final result: {compiled_result}")
         return compiled_result
-
     # ========================================================================
     # UNKNOWN VERSION: Default aggregation (fallback)
     # ========================================================================
@@ -1420,7 +1552,7 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
             extra={
                 "job_id": job_id,
                 "version": version,
-                "message": "This version is not explicitly handled, using fallback logic"
+                "note": "This version is not explicitly handled, using fallback logic"
             }
         )
         
@@ -1439,7 +1571,8 @@ def compile_job_results(job_id: str, job_item: Dict[str, Any]) -> Any:
 def update_job_status_atomic(
     job_id: str,
     status: str,
-    final_result: Dict[str, Any]
+    final_result: Dict[str, Any],
+    version: str = ""
 ) -> None:
     """
     Atomically update job status with final compiled results.
@@ -1447,21 +1580,18 @@ def update_job_status_atomic(
     Uses conditional expression to prevent race conditions when multiple
     Lambdas try to finalize the job simultaneously.
     
-    For payslip jobs: uploads final_result to S3 and stores S3 URL.
+    For payslip jobs (version 3): uploads final_result to S3 and stores S3 URL.
     For other jobs: stores JSON string in DynamoDB.
     
     Args:
         job_id: Unique job identifier
         status: Final job status (COMPLETED or FAILED)
         final_result: Compiled result dictionary
+        version: Job version from input_schema (e.g. '3' for payslip)
     """
     try:
-        # Detect if this is a payslip result (array format or has gridValuesList)
-        is_payslip = False
-        if isinstance(final_result, list):
-            is_payslip = True
-        elif isinstance(final_result, dict) and final_result.get('gridValuesList'):
-            is_payslip = True
+        # Detect payslip by version — version 3 is always payslip
+        is_payslip = str(version) == "3"
         
         # For payslip: upload to S3 and store URL
         # For others: store JSON string in DynamoDB
@@ -1546,40 +1676,81 @@ def update_job_status_atomic(
 def find_document_id_by_filename(request: ProcessingRequest, filename: str) -> str:
     """
     Find document ID from documentsList by matching filename to documentName or documentURL.
-    
-    Logic:
-    - Search documentsList for a document where documentName matches filename
-    - If found, return its documentId
-    - Otherwise, return empty string ""
-    
+
+    Matching strategy (in order, first match wins):
+    1. Exact match: documentName == filename
+    2. Case-insensitive match: documentName.lower() == filename.lower()
+    3. documentURL basename match (handles payloads that only set documentURL,
+       e.g. direct/manual test invocations that bypass presigned_url_generator)
+    4. Single-document fallback: if documentsList has exactly ONE entry, there is
+       no ambiguity — use its documentId regardless of name mismatch
+    Otherwise, return empty string "" (and log loudly, since this indicates a
+    payload/pipeline bug that will surface as a blank documentId downstream).
+
     Args:
         request: Parsed ProcessingRequest with documentsList
         filename: Current filename being processed
-    
+
     Returns:
         documentId matching the filename, or empty string if not found
     """
+    docs = request.documentsList or []
     logger.info("Finding document ID for filename", extra={
         "file_name": filename,
-        "documents_count": len(request.documentsList) if request.documentsList else 0
+        "documents_count": len(docs)
     })
-    
-    # Check if documentsList exists and has documents
-    if not request.documentsList or len(request.documentsList) == 0:
+
+    if not docs:
         logger.warning("❌ No documents in documentsList - returning empty string")
         return ""
-    
-    # Search for matching document by filename
-    for doc in request.documentsList:
-        doc_name = doc.documentName if hasattr(doc, 'documentName') else None
-        
+
+    def _basename(url: str) -> str:
+        # Strip query string, then take the last path segment
+        return url.split('?', 1)[0].rstrip('/').split('/')[-1]
+
+    # Strategy 1: exact documentName match
+    for doc in docs:
+        doc_name = getattr(doc, 'documentName', None)
         if doc_name == filename:
-            doc_id = doc.documentId if hasattr(doc, 'documentId') else ""
-            logger.info(f"✅ Found matching document: '{doc_name}' → documentId: '{doc_id}'")
+            doc_id = getattr(doc, 'documentId', "") or ""
+            logger.info(f"✅ Matched by exact documentName: '{doc_name}' → documentId: '{doc_id}'")
             return doc_id
-    
+
+    # Strategy 2: case-insensitive documentName match
+    filename_lower = filename.lower()
+    for doc in docs:
+        doc_name = getattr(doc, 'documentName', None)
+        if doc_name and doc_name.lower() == filename_lower:
+            doc_id = getattr(doc, 'documentId', "") or ""
+            logger.warning(f"⚠️ Matched by case-insensitive documentName: '{doc_name}' → documentId: '{doc_id}'")
+            return doc_id
+
+    # Strategy 3: documentURL basename match
+    for doc in docs:
+        doc_url = getattr(doc, 'documentURL', None)
+        if doc_url and _basename(doc_url).lower() == filename_lower:
+            doc_id = getattr(doc, 'documentId', "") or ""
+            logger.warning(f"⚠️ Matched by documentURL basename: '{doc_url}' → documentId: '{doc_id}'")
+            return doc_id
+
+    # Strategy 4: single-document fallback (no ambiguity possible)
+    if len(docs) == 1:
+        doc_id = getattr(docs[0], 'documentId', "") or ""
+        logger.warning(
+            f"⚠️ No name/URL match for '{filename}' but documentsList has exactly 1 document — "
+            f"using its documentId: '{doc_id}'"
+        )
+        return doc_id
+
     # No match found - log warning and return empty string
-    logger.warning(f"❌ No document found matching file_name '{filename}' - returning empty string")
+    logger.warning(
+        f"❌ No document found matching file_name '{filename}' - returning empty string",
+        extra={
+            "file_name": filename,
+            "document_names": [getattr(d, 'documentName', None) for d in docs],
+            "document_urls": [getattr(d, 'documentURL', None) for d in docs],
+        }
+    )
     return ""
 
 
@@ -1589,7 +1760,7 @@ async def process_document(
     s3_key: str,
     filename: str,
     job_id: str,
-    input_schema: Dict[str, Any]
+    input_schema: Dict[str, Any],
 ) -> Dict[str, Any]:
     """
     Main document processing pipeline using LangGraph state machine.
@@ -1607,7 +1778,6 @@ async def process_document(
         filename: Original filename
         job_id: Job identifier
         input_schema: Input schema with field definitions
-    
     Returns:
         Processing result dictionary with ExtractionResponse structure
     """
@@ -1656,6 +1826,16 @@ async def process_document(
         fieldListLanguageCode = getattr(request, 'fieldListLanguageCode', None)
         # Extract outputFormat (NEW format - optional)
         outputFormat = getattr(request, 'outputFormat', 'json')
+        # Extract metaData flag (controls LLM prompt format and output fields)
+        meta_data = getattr(request, 'metaData', False) or False
+
+        document_page_count = input_schema.get('_page_count', 0)
+        if str(version) == '3' and document_page_count > 700 and meta_data:
+            original_meta_data = meta_data
+            meta_data = False
+            logger.info("[process_document] Forcing metaData=False for large payslip", extra={
+                            "version": version, "page_count": document_page_count, "original_meta_data": original_meta_data, "effective_meta_data": meta_data
+                        })
         
         #  Extract document_context (optional field)
         document_context = input_schema.get("documentContext") or input_schema.get("document_context")
@@ -1838,9 +2018,9 @@ async def process_document(
             intents = [
                 {
                     "category": intent.category,
-                    "categoryDescription": (intent.categoryDescription or ""),
                     "documentIntent": intent.documentIntent or [],
-                    "intentsMatchType": intent.intentsMatchType or "OR"
+                    "intentsMatchType": intent.intentsMatchType or "OR",
+                    "categoryDescription": intent.categoryDescription or ""
                 }
                 for intent in request.intents
             ]
@@ -1902,7 +2082,29 @@ async def process_document(
             field.model_dump() if hasattr(field, "model_dump") else field
             for field in field_list
         ] if field_list else []
+        
+        # For version 0: read per-file documentType (optional) from documentsList
+        # and normalise top-level DocCategory (str or list) to a list.
+        payload_document_type = None
+        allowed_categories = []
+        if version == "0":
+            # Top-level DocCategory -> allowed categories list
+            raw_doc_category = input_schema.get("DocCategory")
+            if isinstance(raw_doc_category, str) and raw_doc_category.strip():
+                allowed_categories = [raw_doc_category.strip()]
+            elif isinstance(raw_doc_category, list):
+                allowed_categories = [c.strip() for c in raw_doc_category if isinstance(c, str) and c.strip()]
 
+            # Per-document documentCategory -> direct type override for v0 (takes priority)
+            for doc in request.documentsList:
+                if doc.documentName == filename:
+                    payload_document_type = (
+                        getattr(doc, 'documentCategory', None)
+                        or doc.get_attribute('document-type')
+                    )
+                    break
+            logger.info("Version 0 payload_document_type: %s allowed_categories: %s",
+                        payload_document_type, allowed_categories)
         initial_state = {
             "job_id": job_id if job_id is not None else "",
             "document_id": document_id,
@@ -1911,12 +2113,19 @@ async def process_document(
             "file_categorization": file_categorization,
             "field_list": field_list_dicts,
             
+            # Version 0 fields
+            "payload_document_type": payload_document_type,
+            "allowed_categories": allowed_categories,
+            "resolved_document_type": None,
+            "classification_source": None,
+            "unsupported_reason": None,
               # ========== NEW FIELDS ==========
             "bu": bu,  # NEW: Business unit (MANDATORY)
             "version": version,  # NEW: Workflow version (MANDATORY)
             
             "fieldListLanguageCode": fieldListLanguageCode or 'en',  # NEW: Language for prompts
             "outputFormat": outputFormat,  # NEW: Output format (json/excel/csv)
+            "meta_data": meta_data,  # NEW: MetaData flag — True = rich LLM output, False = flat
 
             "language_code": document_language or 'en',
             "request_identifier": request_identifier,
@@ -1942,6 +2151,9 @@ async def process_document(
             "pdf_filename": None,
             "fields_needed": None,
             "gridlist": grid_list_dict,
+            # chunk mode fields
+            "chunk_mode": None,
+            "chunk_info": input_schema.get("_chunk_info"),
             # "document_type": None,
             "masking_result": None,
             "extraction_result": None,
@@ -2039,7 +2251,7 @@ async def process_document(
         result['filename'] = filename
         result['file_category'] = final_state.get("file_category")
         result['entity_map'] = entity_map
-
+        result['resolved_document_type'] = final_state.get("resolved_document_type")
 
 
         logger.info(f"LangGraph workflow completed: {result.get('status') if isinstance(result, dict) else 'success'}", extra={
@@ -2064,6 +2276,269 @@ async def process_document(
             'error': str(e),
             'errorType': 'PROCESSING_ERROR'
         }
+
+
+
+# ============================================================================
+# CHUNKING INFRASTRUCTURE
+# ============================================================================
+
+_lambda_client = None
+
+def _get_lambda_client():
+    global _lambda_client
+    if _lambda_client is None:
+        import boto3
+        _lambda_client = boto3.client('lambda', region_name=AWS_REGION)
+    return _lambda_client
+
+
+def store_chunk_metadata(job_id: str, file_index: int, chunk_plan: list) -> None:
+    """Store chunk plan in DynamoDB job record."""
+    job_item = dynamodb_helper.get_item(table_name=JOB_TABLE_NAME, key={'job_id': job_id})
+    if not job_item:
+        logger.error(f"[CHUNKING] Job {job_id} not found when storing chunk metadata")
+        return
+    files = job_item.get('files', [])
+    if file_index < len(files):
+        files[file_index]['chunks'] = [
+            {"chunk_id": c["chunk_id"], "page_start": c["page_start"],
+             "page_end": c["page_end"], "status": "PENDING", "result_s3": None}
+            for c in chunk_plan
+        ]
+        dynamodb_helper.update_item(
+            table_name=JOB_TABLE_NAME,
+            key={'job_id': job_id},
+            update_expression="SET #files = :files",
+            expression_names={"#files": "files"},
+            expression_values={":files": files},
+        )
+        logger.info(f"[CHUNKING] Stored {len(chunk_plan)} chunks for job {job_id}")
+
+
+def update_chunk_status(job_id: str, file_index: int, chunk_id: int,
+                        status: str, result_s3: str = None, error: str = None) -> None:
+    """Update a single chunk's status in DynamoDB."""
+    job_item = dynamodb_helper.get_item(table_name=JOB_TABLE_NAME, key={'job_id': job_id})
+    if not job_item:
+        return
+    files = job_item.get('files', [])
+    if file_index >= len(files):
+        return
+    chunks = files[file_index].get('chunks', [])
+    for chunk in chunks:
+        if chunk.get('chunk_id') == chunk_id:
+            chunk['status'] = status
+            if result_s3:
+                chunk['result_s3'] = result_s3
+            if error:
+                chunk['error_message'] = error
+            break
+    dynamodb_helper.update_item(
+        table_name=JOB_TABLE_NAME,
+        key={'job_id': job_id},
+        update_expression="SET #files = :files",
+        expression_names={"#files": "files"},
+        expression_values={":files": files},
+    )
+
+
+def invoke_chunk_lambda(job_id: str, s3_bucket: str, s3_key: str,
+                        filename: str, chunk_info: dict, original_sqs_body: dict) -> str:
+    """Invoke a chunk worker Lambda asynchronously."""
+    import json as _json
+    function_name = os.environ.get('AWS_LAMBDA_FUNCTION_NAME', 'event-triggered-processor')
+    chunk_event = {
+        "Records": [{
+            "body": _json.dumps({
+                "Records": [{"s3": {"bucket": {"name": s3_bucket}, "object": {"key": s3_key}}}],
+                "chunk_info": chunk_info,
+                "is_chunk_invocation": True,
+            })
+        }]
+    }
+    response = _get_lambda_client().invoke(
+        FunctionName=function_name,
+        InvocationType='Event',
+        Payload=_json.dumps(chunk_event),
+    )
+    status_code = response.get('StatusCode', 0)
+    if status_code != 202:
+        raise RuntimeError(f"Chunk Lambda invoke failed: status={status_code}")
+    request_id = response.get('ResponseMetadata', {}).get('RequestId', 'unknown')
+    logger.info(f"[CHUNKING] Invoked chunk {chunk_info['chunk_id']}", extra={
+        "job_id": job_id, "chunk_id": chunk_info["chunk_id"],
+        "page_range": f"{chunk_info['page_start']}-{chunk_info['page_end']}",
+    })
+    return request_id
+
+
+def invoke_all_chunks(job_id: str, s3_bucket: str, s3_key: str,
+                      filename: str, chunk_plan: list, original_sqs_body: dict,
+                      document_page_count: int,
+                      employee_segments: list | None = None) -> list:
+    """Invoke Lambda for all chunks in parallel (async invocation)."""
+    total = len(chunk_plan)
+    request_ids = []
+    for chunk in chunk_plan:
+        chunk_info = build_chunk_info(chunk, total, employee_segments=employee_segments)
+        chunk_info['document_page_count'] = document_page_count
+        request_ids.append(invoke_chunk_lambda(
+            job_id=job_id, s3_bucket=s3_bucket, s3_key=s3_key,
+            filename=filename, chunk_info=chunk_info, original_sqs_body=original_sqs_body,
+        ))
+    logger.info(f"[CHUNKING] Invoked all {total} chunk Lambdas", extra={"job_id": job_id})
+    return request_ids
+
+
+def check_all_chunks_completed(job_id: str, file_index: int):
+    """Return (all_completed, any_failed, chunks)."""
+    job_item = dynamodb_helper.get_item(table_name=JOB_TABLE_NAME, key={'job_id': job_id})
+    if not job_item:
+        return False, False, []
+    files = job_item.get('files', [])
+    if file_index >= len(files):
+        return False, False, []
+    chunks = files[file_index].get('chunks', [])
+    if not chunks:
+        return False, False, []
+    completed = sum(1 for c in chunks if c.get('status') == 'COMPLETED')
+    failed = sum(1 for c in chunks if c.get('status') == 'FAILED')
+    all_done = (completed + failed) == len(chunks)
+    logger.info(f"[CHUNKING] Chunk completion: {completed}/{len(chunks)} done, {failed} failed",
+                extra={"job_id": job_id, "file_index": file_index})
+    return all_done, failed > 0, chunks
+
+
+async def merge_chunk_results(job_id: str, file_index: int, filename: str,
+                               chunks: list, s3_bucket: str = '') -> dict:
+    """
+    Merge all chunk results into one final_response, upload merged JSON,
+    then generate the complete Excel from the full dataset.
+    """
+    logger.info(f"[CHUNKING] Starting merge for {len(chunks)} chunks",
+                extra={"job_id": job_id, "file_name": filename})
+    all_pages = []
+    sorted_chunks = sorted(chunks, key=lambda c: c.get('chunk_id', 0))
+    for chunk in sorted_chunks:
+        result_s3 = chunk.get('result_s3')
+        chunk_id = chunk.get('chunk_id')
+        if not result_s3:
+            logger.warning(f"[CHUNKING] Chunk {chunk_id} has no result_s3, skipping")
+            continue
+        try:
+            chunk_result = download_result_from_s3(result_s3)
+            if isinstance(chunk_result, dict):
+                fr = chunk_result.get('final_response', [])
+                if isinstance(fr, list):
+                    all_pages.extend(fr)
+                else:
+                    all_pages.append(fr)
+            elif isinstance(chunk_result, list):
+                all_pages.extend(chunk_result)
+            logger.info(f"[CHUNKING] Chunk {chunk_id} contributed {len(all_pages)} cumulative pages")
+        except Exception as e:
+            logger.error(f"[CHUNKING] Failed to load chunk {chunk_id}", extra={"error": str(e)})
+            raise
+
+    # Sort by page number
+    if all_pages and isinstance(all_pages[0], dict):
+        def _page_key(p):
+            for k in ('pageNumber', 'page_number', 'page'):
+                v = p.get(k)
+                if v is not None:
+                    try:
+                        return int(v)
+                    except (TypeError, ValueError):
+                        pass
+            return 0
+        all_pages.sort(key=_page_key)
+
+    merged_result = {
+        "final_response": all_pages, "version": "3",
+        "chunked": True, "total_chunks": len(chunks), "total_pages": len(all_pages),
+    }
+    logger.info(f"[CHUNKING] Merged {len(all_pages)} pages from {len(chunks)} chunks",
+                extra={"job_id": job_id, "file_name": filename})
+
+    s3_url = upload_result_to_s3(job_id, filename, merged_result)
+
+    # Generate complete Excel from the full merged dataset
+    if s3_bucket:
+        try:
+            await generate_excel_for_merged_chunks(
+                final_response=all_pages, job_id=job_id, s3_bucket=s3_bucket,
+                pdf_filename=filename, version='3', is_gv_job=False,
+            )
+        except Exception as excel_exc:
+            logger.error("[CHUNKING] Excel generation failed after merge — JSON is still valid",
+                         extra={"error": str(excel_exc), "job_id": job_id}, exc_info=True)
+    else:
+        logger.warning("[CHUNKING] s3_bucket not provided — skipping Excel generation",
+                       extra={"job_id": job_id})
+
+    update_file_status_atomic(
+        job_id, file_index, status='COMPLETED',
+        result_json=s3_url, completed_at=datetime.utcnow().isoformat() + 'Z',
+    )
+    logger.info(f"[CHUNKING] Merge complete, result at {s3_url}", extra={"job_id": job_id})
+    return merged_result
+
+
+async def handle_chunk_completion(job_id: str, file_index: int, filename: str,
+                                   s3_bucket: str = '') -> None:
+    """Called after each chunk completes — merges when all chunks done."""
+    all_completed, any_failed, chunks = check_all_chunks_completed(job_id, file_index)
+    if not all_completed:
+        logger.info(f"[CHUNKING] Not all chunks completed yet", extra={"job_id": job_id})
+        return
+    if any_failed:
+        error_msg = "Chunk processing failed"
+        for chunk in chunks:
+            if chunk.get('status') == 'FAILED' and chunk.get('error_message'):
+                error_msg = f"Chunk {chunk.get('chunk_id')} failed: {chunk.get('error_message')}"
+                break
+        update_file_status_atomic(job_id, file_index, status='FAILED',
+                                   error_message=error_msg,
+                                   failed_at=datetime.utcnow().isoformat() + 'Z')
+        check_and_finalize_job(job_id)
+        return
+    logger.info(f"[CHUNKING] All chunks done — starting merge", extra={"job_id": job_id})
+    try:
+        await merge_chunk_results(job_id, file_index, filename, chunks, s3_bucket)
+        check_and_finalize_job(job_id)
+    except Exception as e:
+        logger.error(f"[CHUNKING] Merge failed", extra={"job_id": job_id, "error": str(e)})
+        update_file_status_atomic(job_id, file_index, status='FAILED',
+                                   error_message=str(e),
+                                   failed_at=datetime.utcnow().isoformat() + 'Z')
+        check_and_finalize_job(job_id)
+
+
+async def detect_anchor_label_from_first_page(pdf_bytes: bytes) -> str:
+    """Use first-page text to ask the LLM which field is the employee ID anchor."""
+    try:
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+            first_text = pdf.pages[0].extract_text() or "" if pdf.pages else ""
+        from utils import DynamoDBHelper as _DDB
+        _ddb = _DDB(region_name=AWS_REGION)
+        prompt_item = _ddb.get_item(table_name=PROMPTS_TABLE_NAME, key={"prompt_id": "DOC_SEPERATOR_PROMPT"})
+        if not prompt_item:
+            return "Werknemer"
+        anchor_field_item = prompt_item.get("ANCHORFIELD", [])
+        doc_anchor_fields = [am.get("nl") for am in anchor_field_item if "nl" in am]
+        emp_prompt = prompt_item.get("PROMPT", "")
+        from services.image_processing import extract_data_with_llm_async
+        result = await extract_data_with_llm_async(
+            image_data=first_text.encode(),
+            prompt=emp_prompt.format(doc_anchor_fields=doc_anchor_fields,
+                                     markdown_text=first_text, type_hint="text")
+        )
+        return result.strip() if result and result.strip().lower() not in ["none", "null", ""] else "Werknemer"
+    except Exception as e:
+        logger.warning(f"[CHUNKING] Anchor label detection failed: {e}, using default")
+        return "Werknemer"
 
 
 @logger.inject_lambda_context(log_event=True)
@@ -2167,11 +2642,68 @@ async def _async_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[
             processing_started_at=processing_start.isoformat() + 'Z'
         )
 
-        # client_prompt = input_schema.get('client_prompt',"")
-        # logger.info(f"Client Prompt Fetched from Job Items : {client_prompt}")
-        # metrics.add_metric(name="ClientPromptPresence", unit=MetricUnit.Count, value=1)
-        # document_context = input_schema.get('documentContext') or input_schema.get('document_context')
-        # Process document using LangGraph workflow (NO file download needed - nodes handle S3)
+        # ===== CHUNK INVOCATION DETECTION =====
+        # Check if this is a chunk worker invocation
+        is_chunk_invocation = s3_event.get('is_chunk_invocation', False)
+        chunk_info = s3_event.get('chunk_info')
+        if is_chunk_invocation and chunk_info:
+            logger.append_keys(invocation_type="chunk_worker",
+                               chunk_id=chunk_info.get('chunk_id'),
+                               chunk_page_range=f"{chunk_info.get('page_start')}-{chunk_info.get('page_end')}")
+            logger.info(f"[CHUNK WORKER] Processing chunk {chunk_info.get('chunk_id')}")
+
+        # ===== CHUNKING COORDINATOR LOGIC (version 3, non-chunk invocation) =====
+        if not is_chunk_invocation:
+            try:
+                import pdfplumber as _pdfplumber
+                _pdf_bytes_tmp = s3_helper.download_file(s3_bucket, s3_key)
+                page_count = get_page_count(_pdf_bytes_tmp)
+                logger.info(f"[CHUNKING] Document has {page_count} pages", extra={"page_count": page_count})
+                if should_chunk_document(page_count):
+                    logger.info(f"[CHUNKING] Exceeds threshold ({page_count} > {CHUNK_THRESHOLD}) — becoming COORDINATOR", 
+                               extra={"page_count": page_count, "threshold": CHUNK_THRESHOLD})
+                    logger.append_keys(invocation_type="coordinator")
+                    anchor_label = await detect_anchor_label_from_first_page(_pdf_bytes_tmp)
+                    logger.info(f"[CHUNKING] Using anchor label: '{anchor_label}'")
+                    employee_segments = detect_employee_boundaries(_pdf_bytes_tmp, anchor_label)
+                    logger.info(f"[CHUNKING] Detected {len(employee_segments)} employee segments", 
+                               extra={"segment_count": len(employee_segments)})
+                    chunk_plan = create_chunk_plan(employee_segments, total_pages=page_count)
+                    logger.info(f"[CHUNKING] Created {len(chunk_plan)} chunks", 
+                               extra={"chunk_count": len(chunk_plan)})
+                    store_chunk_metadata(job_id, file_index, chunk_plan)
+                    logger.info(f"[CHUNKING] Stored chunk metadata", extra={"chunk_count": len(chunk_plan)})
+                    invoke_all_chunks(
+                        job_id=job_id, s3_bucket=s3_bucket, s3_key=s3_key,
+                        filename=filename, chunk_plan=chunk_plan, original_sqs_body=s3_event,
+                        document_page_count=page_count,
+                        employee_segments=employee_segments,
+                    )
+                    logger.info(f"[CHUNKING] Invoked all chunk Lambdas", extra={"chunk_count": len(chunk_plan)})
+                    del _pdf_bytes_tmp
+                    return {
+                        'statusCode': 200,
+                        'body': json.dumps({
+                            'job_id': job_id, 'filename': filename,
+                            'status': 'CHUNKING', 'total_chunks': len(chunk_plan),
+                            'message': 'Coordinator invoked chunk workers',
+                        }, ensure_ascii=False)
+                    }
+                else:
+                    del _pdf_bytes_tmp
+                    logger.info("[CHUNKING] Within threshold — proceeding normally", 
+                               extra={"page_count": page_count, "threshold": CHUNK_THRESHOLD})
+            except Exception as _chunk_err:
+                logger.error(f"[CHUNKING] CRITICAL: Chunk detection failed — falling back to normal",
+                            extra={"error": str(_chunk_err), "error_type": type(_chunk_err).__name__},
+                            exc_info=True)
+        # ===== END CHUNKING COORDINATOR =====
+
+        # Pass chunk_info into input_schema so process_document -> nodes can use it
+        if is_chunk_invocation and chunk_info:
+            input_schema['_chunk_info'] = chunk_info
+            input_schema['_page_count'] = chunk_info.get('document_page_count', 0)
+
         logger.info(f"Invoking LangGraph workflow for {filename}")
         result = await process_document(s3_bucket, s3_key, filename, job_id, input_schema)
         logger.info("")
@@ -2189,14 +2721,37 @@ async def _async_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[
         # For other documents: store full JSON in DynamoDB (existing behavior)
         # if file_category == 'payslip' or file_category == 'payslip_global':
         if version == '3':
+            # ===== CHUNK WORKER RESULT HANDLING =====
+            if is_chunk_invocation and chunk_info:
+                chunk_id = chunk_info.get('chunk_id')
+                chunk_failed = result.get('status') == 'failed' or bool(result.get('error'))
+                if chunk_failed:
+                    error_msg = result.get('error', 'Unknown processing error')
+                    logger.error(f"[CHUNK WORKER] Chunk {chunk_id} FAILED: {error_msg}")
+                    update_chunk_status(job_id=job_id, file_index=file_index, chunk_id=chunk_id,
+                                        status='FAILED', error=error_msg)
+                    await handle_chunk_completion(job_id, file_index, filename, s3_bucket)
+                    return {'statusCode': 200, 'body': json.dumps({
+                        'job_id': job_id, 'filename': filename,
+                        'chunk_id': chunk_id, 'status': 'CHUNK_FAILED',
+                        'error': error_msg, 'duration_ms': duration_ms,
+                    }, ensure_ascii=False)}
+
+                s3_url = upload_result_to_s3(job_id, f"chunk_{chunk_id}_{filename}", result)
+                update_chunk_status(job_id=job_id, file_index=file_index, chunk_id=chunk_id,
+                                    status='COMPLETED', result_s3=s3_url)
+                logger.info(f"[CHUNK WORKER] Chunk {chunk_id} complete, checking if all done")
+                await handle_chunk_completion(job_id, file_index, filename, s3_bucket)
+                return {'statusCode': 200, 'body': json.dumps({
+                    'job_id': job_id, 'filename': filename,
+                    'chunk_id': chunk_id, 'status': 'CHUNK_COMPLETED',
+                    'duration_ms': duration_ms,
+                }, ensure_ascii=False)}
+            # ===== END CHUNK WORKER =====
+
             logger.info(f"Payslip detected - uploading result to S3 for {filename}")
-            
-            # Upload result to S3
             s3_url = upload_result_to_s3(job_id, filename, result)
-            
-            # Store S3 URL as result_json
             result_json = s3_url
-            
             logger.info(f"Payslip result stored in S3: {s3_url}")
         else:
             # Non-payslip: store full JSON in DynamoDB (existing behavior)

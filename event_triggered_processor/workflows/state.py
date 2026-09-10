@@ -35,17 +35,17 @@ class ProcessingState(TypedDict):
     request_id: str
     # file_categorization: Optional[str]
     client_prompt: Optional[str]
-
-    # ✅ SHARED: Document context for both Generic Text and Generic Image extraction
-    document_context: Optional[str]  # Context/instructions for generic extraction workflows
     
+    # SHARED: Document context for both Generic Text and Generic Image extraction
+    document_context: Optional[str]  # Context/instructions for generic extraction workflows
+      # MetaData flag — controls LLM response format and output enrichment
+    meta_data: Optional[bool]  # True → include pageNumber/sectionName/confidenceScore; False → flat field/value only
     # Routing and metadata
     version: Optional[str]  # Workflow version for routing
     file_category: Optional[str]  # "contract" or "payslip"
     language_code: Optional[str]  # Language code from request
     request_identifier: Optional[str]  # From input schema
     total_pages: Optional[int]  # Total document pages used by v2e routing
-    
     # Text extraction results (contract pipeline)
     extracted_text: Optional[str]
     extraction_metadata: Optional[Dict[str, Any]]
@@ -57,12 +57,11 @@ class ProcessingState(TypedDict):
     
     # LLM field extraction results (contract pipeline)
     llm_response: Optional[Dict[str, Any]]  # fieldValuesList structure
-
+    
     # ========== V2E (LARGE PDF IMAGE FLOW) FIELDS ==========
     field_page_map: Optional[List[Dict[str, Any]]]  # v2e locate-pages output
     v2e_page_chunks: Optional[List[List[int]]]  # planned page chunks for v2e image extraction
     v2e_chunk_results: Optional[List[Dict[str, Any]]]  # per-chunk extraction results
-    
     # Unmasked results (contract pipeline)
     unmasked_response: Optional[Dict[str, Any]]
     
@@ -164,6 +163,11 @@ class ProcessingState(TypedDict):
     input_json: Optional[str]
     contextList: Optional[List]
     job_id: Optional[str]
+    # Chunk-mode fields — LangGraph strips keys not declared here, so these
+    # MUST be present or chunk workers process the full doc instead of their slice.
+    chunk_mode: Optional[bool]
+    chunk_info: Optional[Dict[str, Any]]
+    page_entity_maps: Optional[List[Dict[str, Any]]]
     # Final formatted response (both pipelines)
     final_response: Optional[list[Any] | Dict[str, Any]]  # ExtractionResponse as dict
     redacted_pdf_filepath: Optional[str] # S3 path to redacted PDF (if applicable) 
@@ -174,3 +178,11 @@ class ProcessingState(TypedDict):
     # Metadata for observability
     processing_time_ms: Optional[float]
     node_timings: Optional[Dict[str, float]]
+    
+    # ========== VERSION 0 FIELDS ==========
+    payload_document_type: Optional[str]   # documentCategory at doc level (single doc override)
+    allowed_categories: Optional[List[str]] # top-level documentCategory normalised to list
+    resolved_document_type: Optional[str]  # Final resolved document type after classification
+    classification_source: Optional[str]   # "payload", "intent_exact", "llm_fallback"
+    unsupported_reason: Optional[str]      # Reason when document type is unsupported
+    # ========== END VERSION 0 FIELDS ==========

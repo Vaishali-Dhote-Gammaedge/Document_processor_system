@@ -445,8 +445,7 @@ async def redact_AutoClassification_pii_node(state: Dict[str, Any]) -> Dict[str,
         # Redact PII using Gateway service
         gateway_service = GatewayRedactionService(config=config)
         decoded_text = extracted_text.encode().decode('unicode_escape')
-        redaction_result = await gateway_service.redact_async(
-            decoded_text,
+        redaction_result = await gateway_service.redact_async(decoded_text,
             language=state.get("language_code")
         )
 

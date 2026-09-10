@@ -15,8 +15,9 @@ from workflows.nodes import (
     extract_fields_node,
     unmask_values_node,
     format_response_node,
-    export_to_excel_node_default 
+    export_to_excel_node_default,
 )
+from workflows.v0_nodes import resolve_doc_type_and_schema_node
 from workflows.payslip_nodes import (
     prepare_payslip_node,
     redact_text_payslip_node,
@@ -83,7 +84,6 @@ from workflows.classification_validation_nodes import(
     unmask_classification_values_node,
     format_classification_response_node
 )
-
 # Import Version 2e nodes (large-PDF variant of version 2)
 from workflows.v2e_nodes import (
     v2e_extract_text,
@@ -93,7 +93,6 @@ from workflows.v2e_nodes import (
     v2e_consolidate,
     route_after_v2e_extract,
 )
-
 from aws_lambda_powertools import Logger
 logger = Logger(service="event-processor-v3-langgraph")
 
@@ -108,7 +107,10 @@ def route_initial(state: ProcessingState) -> str:
         logger.info(f"Triggered generic node , client-prompt : {client_prompt}")
         return "generic_extract_text"
     
-    if version == "1":
+    if version == "0":
+        logger.info("Triggered version 0 unified pipeline (text extract + classify + schema-driven extraction)")
+        return "v0_extract_text"
+    elif version == "1":
         logger.info("Triggered rawTextToLLM workflow")
         return "extract_text"
     elif version == "2":
@@ -117,6 +119,9 @@ def route_initial(state: ProcessingState) -> str:
     elif version == "2e":
         logger.info("Triggered imageToLLM (v2e) large-PDF workflow")
         return "v2e_extract_text"
+    elif version == "0b":
+        logger.info("Triggered version 0b: Image vision + Auto-classification pipeline")
+        return "v2a_image_ocr"
     elif version == "3":
         logger.info("Triggered payslip workflow")
         return "prepare_payslip_global"
@@ -142,6 +147,19 @@ def create_processing_graph():
     # Create the graph
     workflow = StateGraph(ProcessingState)
     
+    # ============================================================================
+    # VERSION 0 PIPELINE NODES
+    # Flow: v0_extract_text -> v0_redact_pii -> v0_resolve_schema -> extract_fields
+    #       -> unmask_values -> format_response -> export_to_excel_default
+    # ============================================================================
+    workflow.add_node("v0_extract_text", extract_text_node)
+    workflow.add_node("v0_redact_pii", redact_pii_node)
+    workflow.add_node("v0_resolve_schema", resolve_doc_type_and_schema_node)
+    workflow.add_node("v0_extract_fields", extract_fields_node)
+    workflow.add_node("v0_unmask_values", unmask_values_node)
+    workflow.add_node("v0_format_response", format_response_node)
+    workflow.add_node("v0_export_to_excel", export_to_excel_node_default)
+
     # Add contract/default pipeline nodes
     workflow.add_node("extract_text", extract_text_node)
     workflow.add_node("redact_pii", redact_pii_node)
@@ -204,6 +222,21 @@ def create_processing_graph():
     workflow.add_node("generic_image_export_to_excel", node8_export_to_excel_node_default)
 
     # ============================================================================
+    # VERSION 2a PIPELINE NODES
+    # Flow: ocr -> pii_redact -> polygon_map -> image_mask -> resolve_schema
+    #       -> vision_extraction -> unredaction -> format -> export
+    # ============================================================================
+    workflow.add_node("v2a_image_ocr", node1_ocr_extraction)
+    workflow.add_node("v2a_pii_redaction", node2_pii_redaction)
+    workflow.add_node("v2a_polygon_mapping", node3_pii_polygon_mapping)
+    workflow.add_node("v2a_image_masking", node4_image_masking)
+    workflow.add_node("v2a_resolve_schema", resolve_doc_type_and_schema_node)
+    workflow.add_node("v2a_vision_extraction", node5_vision_llm_extraction)
+    workflow.add_node("v2a_unredaction", node6_unredaction)
+    workflow.add_node("v2a_format", node7_format_validate)
+    workflow.add_node("v2a_export_to_excel", node8_export_to_excel_node_default)
+
+    # ============================================================================
     # Add Classification Validation Pipeline Nodes
     # ============================================================================
     workflow.add_node("extract_classification_text",extract_classification_text_node)
@@ -211,7 +244,7 @@ def create_processing_graph():
     workflow.add_node("validate_classification_llm",validate_classification_llm_node)
     workflow.add_node("unmask_classification_values",unmask_classification_values_node)
     workflow.add_node("format_classification_response",format_classification_response_node)
-
+    
     # ============================================================================
     # Add Version 2e Pipeline Nodes (large-PDF variant of version 2)
     # ============================================================================
@@ -220,7 +253,8 @@ def create_processing_graph():
     workflow.add_node("v2e_locate_pages", v2e_locate_pages)
     workflow.add_node("v2e_image_extraction", v2e_image_extraction)
     workflow.add_node("v2e_consolidate", v2e_consolidate)
-
+    workflow.add_node("v2e_export_to_excel", node8_export_to_excel_node_default)
+    
     logger.info(f"Registered nodes: {list(workflow.nodes.keys())}")
     # Define edges (linear flow with error handling)
     workflow.add_conditional_edges(START, route_initial)
@@ -662,8 +696,7 @@ def create_processing_graph():
         )
 
     workflow.add_edge("generic_image_export_to_excel", END)
-
-    # ============================================================================
+     # ============================================================================
     # Version 2e edges (large-PDF variant of version 2)
     # ============================================================================
     workflow.add_conditional_edges(
@@ -690,7 +723,91 @@ def create_processing_graph():
         lambda state: "error" if state.get("error") else "continue",
         {"continue": "v2e_consolidate", "error": END}
     )
-    workflow.add_edge("v2e_consolidate", END)
+    workflow.add_conditional_edges(
+        "v2e_consolidate",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2e_export_to_excel", "error": END}
+    )
+    workflow.add_edge("v2e_export_to_excel", END)
+    
+    # ============================================================================
+    # VERSION 2a PIPELINE EDGES
+    # Flow: ocr -> pii_redact -> polygon_map -> image_mask -> resolve_schema
+    #       -> vision_extraction -> unredaction -> format -> export
+    # ============================================================================
+    workflow.add_conditional_edges(
+        "v2a_image_ocr",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_pii_redaction", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_pii_redaction",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_polygon_mapping", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_polygon_mapping",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_image_masking", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_image_masking",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_resolve_schema", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_resolve_schema",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_vision_extraction", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_vision_extraction",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_unredaction", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_unredaction",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_format", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v2a_format",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v2a_export_to_excel", "error": END}
+    )
+    workflow.add_edge("v2a_export_to_excel", END)
+    # ============================================================================
+    workflow.add_conditional_edges(
+        "v0_extract_text",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v0_redact_pii", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v0_redact_pii",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v0_resolve_schema", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v0_resolve_schema",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v0_extract_fields", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v0_extract_fields",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v0_unmask_values", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v0_unmask_values",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v0_format_response", "error": END}
+    )
+    workflow.add_conditional_edges(
+        "v0_format_response",
+        lambda state: "error" if state.get("error") else "continue",
+        {"continue": "v0_export_to_excel", "error": END}
+    )
+    workflow.add_edge("v0_export_to_excel", END)
 
     # Compile the graph
     compiled_graph = workflow.compile()

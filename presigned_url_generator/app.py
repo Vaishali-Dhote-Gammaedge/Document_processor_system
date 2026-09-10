@@ -17,8 +17,7 @@ import os
 import uuid
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Dict, Any, List
-
+from typing import Dict, Any, List, Optional
 import boto3
 from botocore.exceptions import ClientError
 from aws_lambda_powertools import Logger, Tracer, Metrics
@@ -53,7 +52,13 @@ allowed_file_type = "pdf,jpg,jpeg,png,txt,doc,docx,xls,xlsx,csv,application/pdf,
 ALLOWED_FILE_TYPES = set(
     t.strip().lower() for t in allowed_file_type.split(",") if t.strip()
 )
-
+# Common CORS headers returned on every response
+CORS_HEADERS = {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key',
+}
 
 # DynamoDB Table
 job_table = dynamodb.Table(JOB_TABLE_NAME)
@@ -341,7 +346,15 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
     """
     user_info = None
     job_id = None
-    
+    # ============================================================
+    # Handle CORS preflight (OPTIONS) — must respond before auth
+    # ============================================================
+    if event.get('httpMethod') == 'OPTIONS' or event.get('requestContext', {}).get('http', {}).get('method') == 'OPTIONS':
+        return {
+            'statusCode': 200,
+            'headers': CORS_HEADERS,
+            'body': ''
+        }
     try:
         # ============================================================
         # STEP 1: Authenticate Request
@@ -358,10 +371,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
             
             return {
                 'statusCode': 403,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'Unauthorized',
                     'message': auth_error
@@ -388,17 +398,14 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
             logger.warning("Request validation failed", extra={"errors": e.errors()})
             metrics.add_metric(name="ValidationError", unit=MetricUnit.Count, value=1)
             
-            error_details = [f"{err['loc'][0]}: {err['msg']}" for err in e.errors()]
+            error_details = [f"{err['loc'][0] if err.get('loc') else 'request'}: {err['msg']}" for err in e.errors()]
             
             # Write audit log
             write_audit_log(event,None, "FAILED", "Request validation failed")
             
             return {
                 'statusCode': 400,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'Validation failed',
                     'details': error_details
@@ -425,10 +432,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
             
             return {
                 'statusCode': 400,
-                'headers': {
-                    'Content-Type': 'application/json',
-                    'Access-Control-Allow-Origin': '*'
-                },
+                'headers': CORS_HEADERS,
                 'body': json.dumps({
                     'error': 'File validation failed',
                     'details': validation_result['errors']
@@ -518,7 +522,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
             user_info['user_id'],
             user_info['email'],
             sanitized_files,
-            input_schema_dict
+            input_schema_dict,
         )
           # ============================================================
         # STEP 6: Generate Presigned URLs for All Files
@@ -561,10 +565,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
         
         return {
             'statusCode': 200,
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*'
-            },
+            'headers': CORS_HEADERS,
             'body': json.dumps(response_data.dict())
         }
         
@@ -577,10 +578,7 @@ def lambda_handler(event: Dict[str, Any], context: LambdaContext) -> Dict[str, A
         
         return {
             'statusCode': 500,
-            'headers': {
-                'Content-Type': 'application/json',
-                'Access-Control-Allow-Origin': '*'
-            },
+            'headers': CORS_HEADERS,
             'body': json.dumps({
                 'error': 'Internal server error',
                 'message': str(e)

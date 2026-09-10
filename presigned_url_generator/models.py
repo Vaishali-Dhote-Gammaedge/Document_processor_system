@@ -6,7 +6,7 @@ Owner: Deepak Kumar Singh
 Pydantic models for request validation and response structure.
 """
 
-from typing import List, Optional
+from typing import List, Optional, Union
 from pydantic import BaseModel, Field, field_validator , model_validator
 
 
@@ -41,7 +41,22 @@ class UploadRequest(BaseModel):
     fieldList_scope: Optional[str]=Field(default=None)
     gridList_scope: Optional[str]=Field(default=None)
     documentCategoryToValidate: Optional[str] = Field(default=None, description ="document category to validate in validation classification workflow")
-
+    DocCategory: Optional[Union[str, List[str]]] = Field(
+        default=None,
+        description=(
+            "Version 0: top-level category hint. Single string ('payslip') or list "
+            "(['payslip','contract']). Used when per-document DocumentCategory is absent. "
+            "Restricts intent match and LLM classification to only these types."
+        )
+    )
+    metaData: Optional[bool] = Field(
+        default=False,
+        description=(
+            "When True, the LLM returns pageNumber, sectionName, and confidenceScore "
+            "alongside each retrieved value. When False (default), the LLM returns only "
+            "fieldName and fieldValue in a flat format."
+        )
+    )
     @staticmethod
     def _validate_field_item(item, idx, container_name):
         """Validate a single field item structure"""
@@ -239,7 +254,7 @@ class UploadRequest(BaseModel):
             return self
         
         #Schema not required for routing versions 
-        if version in ["3", "4", "5"]:
+        if version in ["0", "0b", "3", "4", "5"]:
             return self
 
         #workflows where model validation will not be applicable because there is no role of fieldList
